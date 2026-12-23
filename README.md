@@ -34,6 +34,7 @@ Press <kbd>/</kbd> or <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> to search the whole histo
 
 ## Also
 
+- **Since you last looked:** commits that arrived while you were away are marked, with a line under the oldest one.
 - **Click a commit** to see its message, co-authors and changed files. Click a file to open its diff.
 - **Hover an author** for a summary card with the files changed and the branch.
 - **AI co-authors** such as Claude, Cursor and Copilot get a badge on the author's avatar.

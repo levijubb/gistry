@@ -38,6 +38,8 @@ export interface RepositoryState {
 export interface Repository {
   readonly rootUri: Uri;
   readonly state: RepositoryState;
+  /** Missing in older editors. */
+  readonly onDidCommit?: Event<void>;
   status(): Promise<void>;
   checkout(treeish: string): Promise<void>;
   createBranch(name: string, checkout: boolean, ref?: string): Promise<void>;

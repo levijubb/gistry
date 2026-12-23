@@ -6,6 +6,7 @@
   const LANE = 16;
   const X0 = 26;
   const TOP = 8;
+  const FRESH_GAP = 24;
   const LIST_INSET = 10;
   const COLORS = 8;
 
@@ -21,6 +22,9 @@
   const failedImg = new Set();
   const byHash = new Map();
   const rowOf = new Map();
+  let FRESH = new Set();
+  /** Row of the oldest commit that's new since the last visit; the divider goes below it. */
+  let freshEnd = -1;
   /** The open search, or null: { id, query, words, commits, done, truncated, error, scroll }. */
   let search = null;
   let pendingReveal = null;
@@ -495,7 +499,7 @@
   const X = (l) => X0 + l * LANE;
 
   function graphSvg(commits, offset, showUncommitted, width, height, fadeFrom) {
-    const Y = (r) => TOP + (r + offset) * ROW + ROW / 2;
+    const Y = (r) => TOP + (r + offset) * ROW + ROW / 2 + (freshEnd >= 0 && r > freshEnd ? FRESH_GAP : 0);
     const yEnd = height;
     let paths = '';
     let knocks = '';
@@ -740,7 +744,7 @@
     // line up, while the chip inside stays as wide as its own text.
     const lead = G.ccMode ? `<span class="cc-slot">${tag}</span>` : tag;
     const text = showCc ? sentence(p.cc.desc) : p.cc?.synthetic ? sentence(p.cc.desc) : p.text;
-    return `<div class="row${dim ? ' dim' : ''}${selected === c.hash ? ' sel' : ''} ${focusClasses(c, r)}" data-hash="${c.hash}" tabindex="-1" data-vscode-context="${contextFor(c)}">
+    return `<div class="row${dim ? ' dim' : ''}${selected === c.hash ? ' sel' : ''}${FRESH.has(c.hash) ? ' fresh' : ''} ${focusClasses(c, r)}" data-hash="${c.hash}" tabindex="-1" data-vscode-context="${contextFor(c)}">
       <div class="gut" data-f="${seg ? seg.key : 'a' + G.rows[r].alloc.id}"></div>
       <div class="msg">${lead}<span class="subject" title="${esc(c.subject)}">${esc(text)}</span>${pillsFor(c, r)}</div>
       <div class="author">${avatar(c.author, c.email, ai)}<span class="name">${esc(c.author)}</span></div>
@@ -992,16 +996,21 @@
     const showUnc = S.uncommitted > 0 && S.tipIsHead;
     const offset = showUnc ? 1 : 0;
     const width = Math.max(64, X0 + G.maxLane * LANE + 24);
+    const gap = freshEnd >= 0 ? FRESH_GAP : 0;
     const totalRows = commits.length + offset + (S.hasMore ? 1 : 0);
     const dangling = G.edges.some((e) => e.toRow === null);
-    const height = TOP + totalRows * ROW + (dangling ? 26 : 0);
-    const fadeFrom = dangling ? TOP + (commits.length + offset) * ROW + (S.hasMore ? ROW / 2 : -8) : Infinity;
+    const height = TOP + totalRows * ROW + gap + (dangling ? 26 : 0);
+    const fadeFrom = dangling ? TOP + (commits.length + offset) * ROW + gap + (S.hasMore ? ROW / 2 : -8) : Infinity;
 
     let rows = '';
     if (showUnc) {
       rows += `<div class="row special uncommitted" id="uncRow" title="Open Source Control"><div class="msg"><span class="subject">Uncommitted changes</span></div><span class="meta-right">${plural(S.uncommitted, 'file')}</span></div>`;
     }
-    rows += commits.map(rowHtml).join('');
+    commits.forEach((c, r) => {
+      rows += rowHtml(c, r);
+      if (r === freshEnd)
+        rows += `<div class="fresh-line"><span>${fmtN(FRESH.size)} new since ${esc(longAge(S.fresh.since))}</span></div>`;
+    });
     if (S.hasMore) {
       rows += `<div class="row special loadmore" id="loadMore"><div class="msg"><span class="subject">${loadingMore ? 'Loading…' : 'Earlier history'}</span></div><span class="meta-right">${S.total === null ? '' : `${fmtN(S.total - commits.length)} more`}</span></div>`;
     }
@@ -1237,7 +1246,7 @@
       : `.graph .gi:not(.${k}) { opacity: .13; }
          .graph path.${k} { stroke-width: 2.3; }
          .rows .row[data-hash]:not(.${k}) > .msg, .rows .row[data-hash]:not(.${k}) > .author, .rows .row[data-hash]:not(.${k}) > .time { opacity: .3; }
-         .rows .row.special { opacity: .3; }
+         .rows .row.special, .rows .fresh-line { opacity: .3; }
          .branches [data-f]:not([data-f="${k}"]) { opacity: .42; }
          .branches .stack-chip:not(:has([data-f="${k}"])) .sk-ic { opacity: .42; }`;
     app.querySelectorAll('.branches [data-f]').forEach((el) => el.classList.toggle('pinned', el.dataset.f === pinned));
@@ -1789,6 +1798,8 @@
       byHash.set(c.hash, c);
       rowOf.set(c.hash, r);
     });
+    FRESH = new Set(S.fresh.hashes);
+    freshEnd = S.commits.findLastIndex((c) => FRESH.has(c.hash));
     indexStacks();
     G = layout(S.commits, S.selected.mainName);
     if (selected && !commitOf(selected)) selected = null;
