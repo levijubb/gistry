@@ -21,6 +21,11 @@
   const failedImg = new Set();
   const byHash = new Map();
   const rowOf = new Map();
+  /** The open search, or null: { id, query, words, commits, done, truncated, error, scroll }. */
+  let search = null;
+  let pendingReveal = null;
+  const searching = () => !!search?.query.trim();
+  const commitOf = (hash) => byHash.get(hash) || search?.commits.find((c) => c.hash === hash);
   const mode = document.body.dataset.mode || 'view';
 
   const app = document.getElementById('app');
@@ -49,6 +54,10 @@
     merged:
       '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14V9.5A4.5 4.5 0 0 0 7.5 5H3M6 2 3 5l3 3"/></svg>',
     pr: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3.5" r="1.6"/><circle cx="4" cy="12.5" r="1.6"/><circle cx="12" cy="12.5" r="1.6"/><path d="M4 5.1v5.8M12 10.9V6.5a2 2 0 0 0-2-2H7M8.6 2.9 7 4.5l1.6 1.6"/></svg>',
+    search:
+      '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></svg>',
+    graph:
+      '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="4.5" cy="8" r="2"/><path d="M4.5 1.5V6M4.5 10v4.5M9.5 4.5h4M9.5 8h4M9.5 11.5h4"/></svg>',
     stack:
       '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 2 14 5 8 8 2 5z"/><path d="M2 8.2l6 3 6-3M2 11.2l6 3 6-3"/></svg>',
     warn: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 14.3 13.5H1.7z"/><path d="M8 6.5v3.2M8 11.6v.1"/></svg>',
@@ -699,6 +708,41 @@
     </div>`;
   }
 
+  /** Escapes `text`, marking the words being searched for. */
+  function highlight(text) {
+    const words = search.words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!words.length) return esc(text);
+    return String(text)
+      .split(new RegExp(`(${words.join('|')})`, 'gi'))
+      .map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)))
+      .join('');
+  }
+
+  function resultHtml(c) {
+    const p = parseCommit(c);
+    const tag = p.cc && (!p.cc.synthetic || G.ccMode) ? ccTag(p.cc, false) : '';
+    const refs = c.refs
+      .filter((x) => x.type !== 'remote')
+      .map((x) => pill(x.type === 'tag' ? I.tag : I.branchSm, x.name, 0));
+    const pr = p.pr && prPill(p.pr, prByNumber(p.pr));
+    return `<div class="row found${selected === c.hash ? ' sel' : ''}" data-hash="${c.hash}" tabindex="-1" data-vscode-context="${contextFor(c)}">
+      <div class="msg">${G.ccMode ? `<span class="cc-slot">${tag}</span>` : tag}<span class="subject" title="${esc(c.subject)}">${highlight(p.cc ? sentence(p.cc.desc) : p.text)}</span>${refs.join('')}${pr || ''}</div>
+      <div class="author">${avatar(c.author, c.email, aiOf(c))}<span class="name">${highlight(c.author)}</span></div>
+      <div class="time" data-t="${c.date}" title="${esc(absDate(c.date))}">${shortAge(c.date)}</div>
+    </div>`;
+  }
+
+  function resultsHtml() {
+    const { commits, done, error } = search;
+    if (error) return `<div class="empty"><div><h3>Search failed</h3><p>${esc(error)}</p></div></div>`;
+    if (!commits.length) {
+      if (!done) return '<div class="scroller"></div>';
+      const isAll = S.selected.value === '__all__';
+      return `<div class="empty"><div><h3>No commits match</h3><p>Searched messages, authors, SHAs and file paths ${isAll ? 'on all branches' : `on <b>${esc(S.selected.label)}</b>`}. Use <code>author:</code> or <code>file:</code> to be specific.</p>${isAll ? '' : '<div class="empty-actions"><button class="empty-btn" id="searchAll">Search all branches</button></div>'}</div></div>`;
+    }
+    return `<div class="scroller" id="scroller"><div class="list"><div class="rows" style="padding-top:${TOP}px">${commits.map(resultHtml).join('')}</div><div style="height:10px"></div></div></div>`;
+  }
+
   function headerHtml() {
     const count =
       S && view === 'list' && S.total !== null
@@ -712,6 +756,7 @@
       <span class="title">Commit History</span>${count}${repoName}
       <span class="spacer"></span>
       ${S ? `<button class="ref-btn" id="refBtn" aria-haspopup="menu" aria-expanded="false" title="Switch branch">${isAll ? I.all : I.branch}<span class="label">${esc(label)}</span>${S && STACK_BRANCH.has(label) ? `<span class="lvl" style="--c: var(--lane-${STACK_BRANCH.get(label).color})">${STACK_BRANCH.get(label).level}/${STACK_BRANCH.get(label).total}</span>` : ''}${I.chevron}</button>` : view === 'skeleton' ? '<span class="ref-btn ghost" aria-hidden="true"></span>' : ''}
+      ${view === 'list' ? `<button class="icon-btn" id="searchBtn" title="Search commits (/)">${I.search}</button>` : ''}
       <button class="icon-btn" id="refreshBtn" title="Refresh">${I.refresh}</button>
       ${mode === 'panel' ? `<button class="icon-btn" id="closeBtn" title="Close">${I.close}</button>` : ''}
       <div class="progress" id="progress"></div>
@@ -858,16 +903,21 @@
       if (hdr) hdr.outerHTML = headerHtml();
       return;
     }
-    const prevScroll = app.querySelector('.scroller')?.scrollTop ?? 0;
+    const prevScroll = opts.scrollTo ?? app.querySelector('.scroller')?.scrollTop ?? 0;
+    const typing = document.activeElement === searchInput;
     let body = '';
     if (view === 'skeleton') body = skeletonHtml();
     else if (view === 'empty') body = emptyHtml();
     else if (view === 'error') body = errorHtml();
-    else body = listHtml();
+    else body = searching() ? resultsHtml() : listHtml();
 
     const enter = (view === 'list' && opts.animate) || (view !== 'list' && view !== renderedView);
     renderedView = view;
-    app.innerHTML = `<div class="shell"><div class="card${enter ? ' enter' : ''}">${headerHtml()}${view === 'list' ? branchesHtml() : ''}${body}${drawerHtml()}</div></div>`;
+    app.innerHTML = `<div class="shell"><div class="card${enter ? ' enter' : ''}">${headerHtml()}${view === 'list' && !searching() ? branchesHtml() : ''}${body}${drawerHtml()}</div></div>`;
+    if (search && view === 'list') {
+      app.querySelector('.hdr').after(searchBar);
+      if (typing) searchInput.focus();
+    }
     alignTags();
     applyFocus();
 
@@ -921,7 +971,7 @@
 
   function drawerHtml() {
     if (!selected || view !== 'list') return '';
-    const c = byHash.get(selected);
+    const c = commitOf(selected);
     if (!c) return '';
     const ai = aiOf(c);
     const d = details.get(c.hash);
@@ -977,6 +1027,7 @@
             <span>${esc(c.author)}</span><span class="sep-dot">·</span>
             <span title="${esc(absDate(c.date))}">${esc(longAge(c.date))}</span><span class="sep-dot">·</span>
             <button class="sha" id="copySha" title="Copy full SHA">${c.hash.slice(0, 7)}${I.copy}</button>
+            ${searching() ? `<button class="sha plain" id="reveal" title="Show in graph (Enter)">${I.graph}Show in graph</button>` : ''}
           </div>
         </div>
         <button class="icon-btn dr-close" id="drClose" title="Close (Esc)">${I.close}</button>
@@ -1086,7 +1137,7 @@
   function select(hash, scroll) {
     selected = hash;
     if (hash) {
-      const c = byHash.get(hash);
+      const c = commitOf(hash);
       if (c) requestDetails(c);
     }
     app.querySelectorAll('.row.sel').forEach((el) => el.classList.remove('sel'));
@@ -1106,7 +1157,7 @@
         card.appendChild(fresh);
       }
     } else if (open) closeDrawer(open);
-    if (scroll && el) el.scrollIntoView({ block: 'nearest' });
+    if (scroll && el) el.scrollIntoView({ block: scroll === true ? 'nearest' : scroll });
   }
 
   function refreshDrawer() {
@@ -1129,7 +1180,7 @@
   let hoverFocus = null;
   let pinned = null;
   function applyFocus() {
-    const k = hoverFocus ?? pinned;
+    const k = searching() ? null : (hoverFocus ?? pinned);
     focusStyle.textContent = !k
       ? ''
       : `.graph .gi:not(.${k}) { opacity: .13; }
@@ -1176,7 +1227,7 @@
       : humans.length
         ? `with ${esc(humans.map((p) => p.name).join(', '))}`
         : esc(c.email);
-    const glow = ai?.kind === 'claude' ? 'var(--claude)' : `var(--lane-${G.rowColor[r]})`;
+    const glow = ai?.kind === 'claude' ? 'var(--claude)' : `var(--lane-${G.rowColor[r] ?? 0})`;
     const d = details.get(c.hash);
     const changed =
       !d || d === 'loading'
@@ -1184,7 +1235,8 @@
         : d.error
           ? '—'
           : `${plural(d.files.length, 'file')}&nbsp; <span class="add">+${fmtN(d.add)}</span> <span class="del">−${fmtN(d.del)}</span>`;
-    const a = G.rows[r].alloc;
+    // A search can find commits that aren't in the graph.
+    const a = G.rows[r]?.alloc ?? { name: null, fork: null, merge: null };
     const branch = a.name;
     const fork = a.fork !== null ? S.commits[a.fork] : null;
     const merge = a.merge !== null ? S.commits[a.merge] : null;
@@ -1229,7 +1281,7 @@
   function showCard(rowEl, anchor) {
     const hash = rowEl.dataset.hash;
     const r = rowOf.get(hash);
-    const c = byHash.get(hash);
+    const c = commitOf(hash);
     if (!c) return;
     hoverHash = hash;
     requestDetails(c);
@@ -1258,7 +1310,7 @@
     if (!hoverHash) return;
     const rowEl = app.querySelector(`.row[data-hash="${hoverHash}"]`);
     if (!rowEl) return hideCard();
-    card.innerHTML = hovercardHtml(byHash.get(hoverHash), rowOf.get(hoverHash));
+    card.innerHTML = hovercardHtml(commitOf(hoverHash), rowOf.get(hoverHash));
   }
 
   app.addEventListener('mouseover', (ev) => {
@@ -1434,6 +1486,94 @@
     renderMenu();
   });
 
+  const searchBar = document.createElement('div');
+  searchBar.className = 'searchbar';
+  searchBar.innerHTML = `${I.search}<input type="text" placeholder="Search messages, authors, SHAs or files" aria-label="Search commits" spellcheck="false" autocomplete="off"><span class="found-n" role="status"></span><button class="icon-btn" title="Close (Esc)">${I.close}</button>`;
+  const searchInput = searchBar.querySelector('input');
+  const foundLabel = searchBar.querySelector('.found-n');
+  let searchTimer = 0;
+  let searchId = 0;
+
+  function openSearch() {
+    if (view !== 'list') return;
+    if (!search) {
+      search = { query: '', words: [], commits: [], done: true, scroll: 0 };
+      searchInput.value = '';
+      foundLabel.textContent = '';
+      app.querySelector('.hdr').after(searchBar);
+    }
+    searchInput.focus();
+    searchInput.select();
+  }
+
+  function closeSearch() {
+    if (!search) return;
+    clearTimeout(searchTimer);
+    const { scroll } = search;
+    const wasSearching = searching();
+    if (wasSearching) vscode.postMessage({ type: 'search', id: ++searchId, query: '' });
+    const hash = selected;
+    if (hash && !byHash.has(hash)) selected = null;
+    search = null;
+    searchBar.remove();
+    if (wasSearching) render({ scrollTo: scroll });
+  }
+
+  function runSearch() {
+    clearTimeout(searchTimer);
+    const query = searchInput.value;
+    if (!searching() && query.trim()) search.scroll = app.querySelector('.scroller')?.scrollTop ?? 0;
+    const wasSearching = searching();
+    search.query = query;
+    vscode.postMessage({ type: 'search', id: ++searchId, query });
+    search.id = searchId;
+    if (!query.trim()) {
+      foundLabel.textContent = '';
+      search.commits = [];
+      if (selected && !byHash.has(selected)) selected = null;
+      if (wasSearching) render({ scrollTo: search.scroll });
+      return;
+    }
+    // Keep the previous results up while git looks, so typing doesn't flicker.
+    search.done = false;
+    searchTimer = setTimeout(() => (foundLabel.textContent = 'Searching…'), 200);
+  }
+
+  function showResults(m) {
+    if (m.id !== search?.id) return;
+    if (!m.done && !m.commits.length) return;
+    clearTimeout(searchTimer);
+    // The words to mark: everything but `file:` terms, without their prefixes.
+    const terms = search.query.match(/(?:\w+:)?(?:"[^"]*"?|\S+)/g) ?? [];
+    search.words = terms
+      .filter((t) => !/^(file|path):/i.test(t))
+      .map((t) => t.replace(/^author:/i, '').replace(/"/g, ''))
+      .filter(Boolean);
+    const first = !app.querySelector('.row.found');
+    Object.assign(search, { commits: m.commits, done: m.done, truncated: m.truncated, error: m.error });
+    Object.assign(S.avatars, m.avatars);
+    foundLabel.textContent =
+      m.error || !m.commits.length ? '' : `${fmtN(m.commits.length)}${m.truncated || !m.done ? '+' : ''}`;
+    if (selected && !commitOf(selected)) selected = null;
+    hideCard();
+    render(first || m.done ? { scrollTo: 0 } : {});
+  }
+
+  /** Leaves the search and shows a commit in the graph, loading more history if it's further back. */
+  function reveal(hash) {
+    closeSearch();
+    if (byHash.has(hash)) return select(hash, 'center');
+    pendingReveal = hash;
+    setProgress(true);
+    vscode.postMessage({ type: 'reveal', hash });
+  }
+
+  searchInput.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 100);
+  });
+  searchBar.querySelector('button').addEventListener('click', closeSearch);
+
   function setProgress(on) {
     app.querySelector('#progress')?.classList.toggle('on', on);
   }
@@ -1441,6 +1581,12 @@
   app.addEventListener('click', (ev) => {
     const t = ev.target;
     if (t.closest('#refBtn')) return menuOpen ? closeMenu() : openMenu();
+    if (t.closest('#searchBtn')) return search ? closeSearch() : openSearch();
+    if (t.closest('#searchAll')) {
+      setProgress(true);
+      return vscode.postMessage({ type: 'selectRef', ref: '__all__' });
+    }
+    if (t.closest('#reveal')) return reveal(selected);
     if (t.closest('#refreshBtn') || t.closest('#retryBtn')) {
       setProgress(true);
       return vscode.postMessage({ type: 'refresh' });
@@ -1458,6 +1604,7 @@
     if (svEl) {
       const seg = STACK_BRANCH.get(svEl.dataset.svb);
       if (!seg) return;
+      if (searching()) return reveal(seg.branch.tip);
       return rowOf.has(seg.branch.tip) ? select(seg.branch.tip, true) : showSegment(seg);
     }
     const stripEl = t.closest('.branches [data-f]');
@@ -1469,7 +1616,7 @@
     const tagEl = t.closest('.cc.live [data-f]');
     if (tagEl) return togglePin(tagEl.dataset.f, false);
     const jumpEl = t.closest('[data-jump]');
-    if (jumpEl) return select(jumpEl.dataset.jump, true);
+    if (jumpEl) return searching() ? reveal(jumpEl.dataset.jump) : select(jumpEl.dataset.jump, true);
     if (t.closest('#loadMore')) return loadMore();
     const fileEl = t.closest('.file');
     if (fileEl && selected) {
@@ -1512,19 +1659,30 @@
       return;
     }
     if (view !== 'list') return;
+    const typing = ev.target === searchInput;
+    if ((ev.key === '/' && !typing) || ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f')) {
+      ev.preventDefault();
+      return openSearch();
+    }
+    if (ev.key === 'Escape' && search && (typing || !selected)) return closeSearch();
+    if (ev.key === 'Enter' && searching() && !ev.target.closest('button')) {
+      const hash = selected ?? search.commits[0]?.hash;
+      return hash && reveal(hash);
+    }
     if (ev.key === 'Escape' && selected) return select(null);
     if (ev.key === 'Escape' && pinned) {
       pinned = null;
       return applyFocus();
     }
-    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'j' || ev.key === 'k') {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || (!typing && (ev.key === 'j' || ev.key === 'k'))) {
       ev.preventDefault();
-      const commits = S.commits;
+      const commits = searching() ? search.commits : S.commits;
+      if (!commits.length) return;
       const i = selected ? commits.findIndex((c) => c.hash === selected) : -1;
       const down = ev.key === 'ArrowDown' || ev.key === 'j';
       const next = Math.min(commits.length - 1, Math.max(0, i < 0 ? 0 : i + (down ? 1 : -1)));
       select(commits[next].hash, true);
-      if (down && next >= commits.length - 3 && S.hasMore) loadMore();
+      if (down && next >= commits.length - 3 && S.hasMore && !searching()) loadMore();
     }
   });
 
@@ -1582,12 +1740,17 @@
     });
     indexStacks();
     G = layout(S.commits, S.selected.mainName);
-    if (selected && !byHash.get(selected)) selected = null;
+    if (selected && !commitOf(selected)) selected = null;
     loadingMore = false;
     view = 'list';
     hideCard();
     render({ animate: animate && (changedRef || firstPaint), resetScroll: changedRef });
-    if (selected) requestDetails(byHash.get(selected));
+    if (selected) requestDetails(commitOf(selected));
+    if (searching()) runSearch();
+    if (pendingReveal && byHash.has(pendingReveal)) {
+      select(pendingReveal, 'center');
+      pendingReveal = null;
+    }
   }
 
   window.addEventListener('message', (ev) => {
@@ -1603,11 +1766,23 @@
           if (view === 'list') render();
         }
         break;
+      case 'openSearch':
+        openSearch();
+        break;
+      case 'results':
+        if (S) showResults(m);
+        break;
+      case 'revealFailed':
+        pendingReveal = null;
+        setProgress(false);
+        break;
       case 'loading':
         setProgress(!m.done);
         break;
       case 'empty':
         S = null;
+        search = null;
+        searchBar.remove();
         emptyInfo = m;
         view = m.reason === 'loading' ? 'skeleton' : 'empty';
         selected = null;

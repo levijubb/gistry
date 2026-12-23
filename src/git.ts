@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 export interface RefInfo {
@@ -194,6 +194,137 @@ export function childrenFirst<T extends Pick<CommitInfo, 'hash' | 'parents'>>(co
   };
   for (; reached < commits.length; reached++) if (waiting[reached] === 0) emit(reached);
   return out;
+}
+
+export interface SearchQuery {
+  /** Lower-cased words that must all appear in the message, author or SHA. */
+  text: string[];
+  author: string[];
+  file: string[];
+}
+
+/** Splits `fix upload author:mia file:"src/my dir"` into its parts. */
+export function parseSearch(input: string): SearchQuery {
+  const q: SearchQuery = { text: [], author: [], file: [] };
+  for (const m of input.matchAll(/(?:(author|file|path):)?(?:"([^"]*)"?|(\S+))/gi)) {
+    const word = (m[2] ?? m[3] ?? '').trim();
+    if (!word || /^(author|file|path):$/i.test(word)) continue;
+    const field = m[1]?.toLowerCase();
+    if (field === 'author') q.author.push(word.toLowerCase());
+    else if (field) q.file.push(word);
+    else q.text.push(word.toLowerCase());
+  }
+  return q;
+}
+
+const looksLikePath = (word: string) => /[\w)\]]\/|\/[\w([]|\w\.[a-z]\w{0,5}$/i.test(word);
+
+export interface SearchResult {
+  commits: CommitInfo[];
+  /** There are more matches than `limit`. */
+  truncated: boolean;
+}
+
+/**
+ * Searches the whole history of `revArgs`, stopping as soon as `limit` commits match. A word that
+ * looks like a path matches changed files as well as messages. Abort `signal` to stop git early.
+ */
+export async function searchLog(
+  gitPath: string,
+  cwd: string,
+  revArgs: string[],
+  query: SearchQuery,
+  limit: number,
+  refs: Map<string, RefInfo[]>,
+  signal?: AbortSignal,
+  onProgress?: (commits: CommitInfo[]) => void
+): Promise<SearchResult> {
+  const found = new Map<string, CommitInfo>();
+  const result = () => [...found.values()].sort((a, b) => b.date - a.date);
+  const add = (c: CommitInfo) => {
+    found.set(c.hash, c);
+    onProgress?.(result());
+  };
+  const runs = [streamMatches(gitPath, cwd, revArgs, query, limit + 1, refs, signal, add)];
+
+  const paths = query.text.filter(looksLikePath);
+  if (paths.length) {
+    const byFile = { ...query, text: query.text.filter((w) => !paths.includes(w)), file: [...query.file, ...paths] };
+    runs.push(streamMatches(gitPath, cwd, revArgs, byFile, limit + 1, refs, signal, add));
+  }
+  // A SHA may belong to a commit outside the history being searched.
+  if (query.text.length === 1 && !query.author.length && !query.file.length && /^[0-9a-f]{4,40}$/.test(query.text[0])) {
+    runs.push(
+      runGit(gitPath, cwd, ['log', '-1', LOG_FORMAT, `${query.text[0]}^{commit}`, '--']).then(
+        (out) => {
+          const c = parseRecord(out.split('\x1e')[0], refs);
+          if (c) add(c);
+        },
+        () => {}
+      )
+    );
+  }
+  await Promise.all(runs);
+  const commits = result();
+  return { commits: commits.slice(0, limit), truncated: commits.length > limit };
+}
+
+function streamMatches(
+  gitPath: string,
+  cwd: string,
+  revArgs: string[],
+  query: SearchQuery,
+  limit: number,
+  refs: Map<string, RefInfo[]>,
+  signal: AbortSignal | undefined,
+  onMatch: (c: CommitInfo) => void
+): Promise<void> {
+  const matches = (c: CommitInfo) => {
+    const author = `${c.author} ${c.email} ${c.coAuthors.map((a) => `${a.name} ${a.email}`).join(' ')}`.toLowerCase();
+    if (!query.author.every((w) => author.includes(w))) return false;
+    if (!query.text.length) return true;
+    const text = `${c.subject}\n${c.body}`.toLowerCase();
+    return query.text.every((w) => text.includes(w) || author.includes(w) || (w.length >= 4 && c.hash.startsWith(w)));
+  };
+  // `*` and `?` work as wildcards; brackets are common in file names (`[id].tsx`), so they're literal.
+  // They can't be escaped with a backslash, which git turns into a slash on Windows.
+  const pathspecs = query.file.map((f) => `:(icase)*${f.replaceAll('[', '[[]')}*`);
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return resolve();
+    const child = spawn(gitPath, [...GLOBAL_ARGS, 'log', LOG_FORMAT, ...revArgs, '--', ...pathspecs], {
+      cwd,
+      env: gitEnv(),
+      signal,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let buffer = '';
+    let stderr = '';
+    let count = 0;
+    let stopped = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+    child.stdout.on('data', (chunk: string) => {
+      if (stopped) return;
+      const records = (buffer + chunk).split('\x1e');
+      buffer = records.pop()!;
+      for (const rec of records) {
+        const c = parseRecord(rec, refs);
+        if (!c || !matches(c)) continue;
+        onMatch(c);
+        if (++count >= limit) {
+          stopped = true;
+          child.kill();
+          break;
+        }
+      }
+    });
+    child.on('error', (err) => (signal?.aborted ? resolve() : reject(err)));
+    child.on('close', (code) => {
+      if (code && !stopped && !signal?.aborted) reject(new Error(stderr.trim() || `git log exited with ${code}`));
+      else resolve();
+    });
+  });
 }
 
 export async function countCommits(gitPath: string, cwd: string, revArgs: string[]): Promise<number> {

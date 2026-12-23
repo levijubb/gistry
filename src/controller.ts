@@ -6,6 +6,7 @@ import {
   avatarUrl,
   type CommitInfo,
   countCommits,
+  parseSearch,
   type RefSnapshot,
   type RemoteInfo,
   readChanges,
@@ -13,6 +14,7 @@ import {
   readRefs,
   readRemote,
   runGit,
+  searchLog,
 } from './git';
 import type { API, Repository } from './gitApi';
 import { fetchGitHubPrs, type GitHubPrs } from './github';
@@ -22,6 +24,9 @@ import { computeStacks, detectTrunk, type PrInfo, type StackResult } from './sta
 const PR_TTL = 2 * 60 * 1000;
 /** How long the first commits may wait for stacks and totals, so that they usually arrive together. */
 const EXTRAS_GRACE = 60;
+const SEARCH_LIMIT = 200;
+/** The furthest back "Show in graph" will load. */
+const MAX_REVEAL = 5000;
 
 export const ALL_BRANCHES = '__all__';
 
@@ -33,6 +38,8 @@ type Mode = 'view' | 'panel';
 export interface Host {
   readonly webview: vscode.Webview;
   isVisible(): boolean;
+  /** Whether an editor panel is the active one. */
+  isActive?(): boolean;
   readonly onDidChangeVisible: vscode.Event<unknown>;
   close?(): void;
 }
@@ -116,13 +123,15 @@ export class HistoryController implements vscode.Disposable {
   private remoteRead: Promise<void> | undefined;
   private forge: GitHubPrs & { at: number; loading: boolean } = this.noForge();
   private stackCache: { key: string; result: StackResult } | undefined;
+  private search: { id: number; abort: AbortController } | undefined;
+  private focusSearch = false;
 
   constructor(
     private readonly host: Host,
     private readonly ctx: vscode.ExtensionContext,
     /** Resolves to undefined if Git is disabled or missing; attach() is called if that changes. */
     private readonly git: Promise<API | undefined>,
-    private readonly mode: Mode
+    readonly mode: Mode
   ) {
     const { webview } = host;
     this.limit = this.pageSize();
@@ -182,6 +191,7 @@ export class HistoryController implements vscode.Disposable {
   dispose() {
     this.ready = false;
     this.setLooking(false);
+    this.search?.abort.abort();
     for (const t of [this.timer, this.prTimer, this.saveTimer]) clearTimeout(t);
     this.repoDisposables.forEach((d) => d.dispose());
     this.disposables.forEach((d) => d.dispose());
@@ -192,6 +202,15 @@ export class HistoryController implements vscode.Disposable {
     this.remoteRead = undefined;
     this.forge.at = 0;
     this.reload();
+  }
+
+  get isActivePanel() {
+    return this.host.isActive?.() ?? false;
+  }
+
+  openSearch() {
+    this.focusSearch = !this.ready;
+    this.post({ type: 'openSearch' });
   }
 
   private pageSize() {
@@ -266,6 +285,8 @@ export class HistoryController implements vscode.Disposable {
     this.remoteRead = undefined;
     this.forge = this.noForge();
     this.stackCache = undefined;
+    this.search?.abort.abort();
+    this.search = undefined;
     this.ref = root ? this.ctx.workspaceState.get<string | null>(this.refKey(), null) : null;
     this.updateLooking();
   }
@@ -591,11 +612,76 @@ export class HistoryController implements vscode.Disposable {
     return result;
   }
 
+  private async runSearch(id: number, input: string) {
+    this.search?.abort.abort();
+    this.search = undefined;
+    const { root, gitPath, refs } = this;
+    const query = parseSearch(input);
+    if (!root || !gitPath || !refs || !(query.text.length || query.author.length || query.file.length)) return;
+
+    const search = (this.search = { id, abort: new AbortController() });
+    const send = (commits: CommitInfo[], done: boolean, truncated = false) => {
+      if (this.search !== search) return;
+      this.post({ type: 'results', id, commits, done, truncated, avatars: this.avatars(commits) });
+    };
+    let last = Date.now();
+    try {
+      const { commits, truncated } = await searchLog(
+        gitPath,
+        root,
+        revArgs(this.ref),
+        query,
+        SEARCH_LIMIT,
+        refs.byCommit,
+        search.abort.signal,
+        (found) => {
+          if (Date.now() - last < 150) return;
+          last = Date.now();
+          send(found.slice(0, SEARCH_LIMIT), false);
+        }
+      );
+      send(commits, true, truncated);
+    } catch (err) {
+      if (this.search === search) this.post({ type: 'results', id, commits: [], done: true, error: String(err) });
+    }
+  }
+
+  /** Loads enough history to include a commit that a search found. */
+  private async reveal(commit: string) {
+    const { root, gitPath, refs } = this;
+    if (!root || !gitPath || !refs) return;
+    const position = async (ref: string | null) =>
+      (await runGit(gitPath, root, ['rev-list', ...revArgs(ref), '--'])).split('\n').indexOf(commit);
+
+    let ref = this.ref;
+    let at = await position(ref);
+    if (at < 0 && ref !== ALL_BRANCHES) {
+      ref = ALL_BRANCHES;
+      at = await position(ref);
+    }
+    if (root !== this.root) return;
+    if (at < 0 || at > MAX_REVEAL) {
+      const why = at < 0 ? 'isn’t on any local branch' : `is ${at.toLocaleString('en-US')} commits back`;
+      this.post({ type: 'revealFailed' });
+      void vscode.window.showInformationMessage(`Gistry can’t show ${commit.slice(0, 7)} in the graph: it ${why}.`);
+      return;
+    }
+    if (ref !== this.ref) {
+      this.ref = ref;
+      this.limit = this.pageSize();
+      await this.ctx.workspaceState.update(this.refKey(), ref);
+    }
+    const page = this.pageSize();
+    this.limit = Math.max(this.limit, Math.ceil((at + 20) / page) * page);
+    await this.reload();
+  }
+
   private async onMessage(m: any) {
     try {
       switch (m?.type) {
         case 'ready':
           this.ready = true;
+          if (this.focusSearch) this.openSearch();
           await this.reload();
           break;
         case 'refresh':
@@ -615,6 +701,12 @@ export class HistoryController implements vscode.Disposable {
         case 'loadMore':
           this.limit += this.pageSize();
           await this.reload();
+          break;
+        case 'search':
+          await this.runSearch(Number(m.id), String(m.query ?? ''));
+          break;
+        case 'reveal':
+          await this.reveal(String(m.hash));
           break;
         case 'details': {
           if (!this.root || !this.gitPath) return;
