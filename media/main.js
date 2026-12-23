@@ -58,6 +58,14 @@
       '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.2 3.2"/></svg>',
     graph:
       '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="4.5" cy="8" r="2"/><path d="M4.5 1.5V6M4.5 10v4.5M9.5 4.5h4M9.5 8h4M9.5 11.5h4"/></svg>',
+    passing:
+      '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m2.8 8.6 3.4 3.4 7-8"/></svg>',
+    failing:
+      '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m3.6 3.6 8.8 8.8m0-8.8-8.8 8.8"/></svg>',
+    pending:
+      '<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="4.2"/></svg>',
+    review:
+      '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M2.3 3h11.4v8H8l-3.2 2.7V11H2.3z"/></svg>',
     stack:
       '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 2 14 5 8 8 2 5z"/><path d="M2 8.2l6 3 6-3M2 11.2l6 3 6-3"/></svg>',
     warn: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 14.3 13.5H1.7z"/><path d="M8 6.5v3.2M8 11.6v.1"/></svg>',
@@ -317,11 +325,43 @@
     if (info?.url) return info.url;
     return S.remote?.prUrl ? S.remote.prUrl.replace('{n}', String(n)) : '';
   }
+  const REVIEW_LABEL = { approved: 'Approved', changes: 'Changes requested', required: 'Review required' };
+  function checksLabel({ state, total, pending, failing }) {
+    if (state === 'failing') {
+      return failing.length ? `${fmtN(failing.length)} of ${plural(total, 'check')} failing` : 'Checks failing';
+    }
+    if (state === 'pending') return pending ? `${plural(pending, 'check')} running` : 'Checks pending';
+    return `${plural(total, 'check')} passed`;
+  }
+  /** CI and review icons for a PR. "Review required" is the default for most PRs, so it gets no icon. */
+  function prMarks(pr) {
+    const checks = pr?.checks ? `<span class="mk ${pr.checks.state}">${I[pr.checks.state]}</span>` : '';
+    const review = pr?.review && pr.review !== 'required' ? `<span class="mk ${pr.review}">${I.review}</span>` : '';
+    return checks + review;
+  }
+  function prStatusText(pr) {
+    return [pr?.checks && checksLabel(pr.checks), REVIEW_LABEL[pr?.review]].filter(Boolean);
+  }
+  function prStatusHtml(pr) {
+    if (!pr?.checks && !pr?.review) return '';
+    const failing = pr.checks?.failing ?? [];
+    const names = failing
+      .slice(0, 8)
+      .map((f) => `<button class="ck"${f.url ? ` data-url="${esc(f.url)}"` : ' disabled'}>${esc(f.name)}</button>`);
+    if (failing.length > 8) names.push(`<span class="ck-more">+${failing.length - 8} more</span>`);
+    return `<div class="prstatus">
+      ${pr.checks ? `<div><span class="mk ${pr.checks.state}">${I[pr.checks.state]}</span>${esc(checksLabel(pr.checks))}</div>` : ''}
+      ${names.length ? `<div class="cks">${names.join('')}</div>` : ''}
+      ${pr.review ? `<div><span class="mk ${pr.review}">${I.review}</span>${REVIEW_LABEL[pr.review]}</div>` : ''}
+    </div>`;
+  }
   function prPill(n, info, withState = false) {
     const st = prState(info);
     const url = prUrl(n, info);
-    const title = `#${n}${info?.title ? ' · ' + info.title : ''}${st ? ' · ' + PR_LABEL[st] : ''}${url ? '\nClick to open' : ''}`;
-    return `<span class="pill pr ${st}"${url ? ` data-url="${esc(url)}"` : ''} title="${esc(title)}">${I.pr}<span class="pl">#${n}</span>${withState && st ? `<span class="note">${PR_LABEL[st]}</span>` : ''}</span>`;
+    const title = `#${n}${info?.title ? ' · ' + info.title : ''}${st ? ' · ' + PR_LABEL[st] : ''}${prStatusText(info)
+      .map((t) => '\n' + t)
+      .join('')}${url ? '\nClick to open' : ''}`;
+    return `<span class="pill pr ${st}"${url ? ` data-url="${esc(url)}"` : ''} title="${esc(title)}">${I.pr}<span class="pl">#${n}</span>${prMarks(info)}${withState && st ? `<span class="note">${PR_LABEL[st]}</span>` : ''}</span>`;
   }
 
   function focusClasses(c, r) {
@@ -771,7 +811,7 @@
         const seg = STACK_BRANCH.get(b.name);
         const inView = rowOf.has(b.tip);
         const pr = b.pr || S.prs?.[b.name];
-        return `<button class="seg${inView ? '' : ' off'}" data-f="${seg.key}" style="--c: var(--lane-${seg.color})" title="${esc(stackSegTitle(seg, pr, inView))}"><span class="dot"></span><span class="cn">${esc(b.name)}</span>${pr ? `<span class="cm pr-n ${prState(pr)}">#${pr.number}</span>` : ''}${b.needsRestack ? `<span class="rs">${I.warn}</span>` : ''}</button>`;
+        return `<button class="seg${inView ? '' : ' off'}" data-f="${seg.key}" style="--c: var(--lane-${seg.color})" title="${esc(stackSegTitle(seg, pr, inView))}"><span class="dot"></span><span class="cn">${esc(b.name)}</span>${pr ? `<span class="cm pr-n ${prState(pr)}">#${pr.number}</span>${prMarks(pr)}` : ''}${b.needsRestack ? `<span class="rs">${I.warn}</span>` : ''}</button>`;
       });
       const joined = segs
         .map((html, i) => {
@@ -825,7 +865,11 @@
       `${b.name} — PR ${seg.level} of ${seg.total} on ${seg.stack.trunk}`,
       `${plural(b.commits.length, 'commit')} · based on ${b.parent}`,
     ];
-    if (pr) lines.push(`#${pr.number}${pr.title ? ' ' + pr.title : ''}${pr.state ? ' · ' + PR_LABEL[pr.state] : ''}`);
+    if (pr)
+      lines.push(
+        `#${pr.number}${pr.title ? ' ' + pr.title : ''}${pr.state ? ' · ' + PR_LABEL[pr.state] : ''}`,
+        ...prStatusText(pr)
+      );
     if (b.needsRestack) lines.push(`⚠ Needs restack — ${b.parent} has moved on`);
     if (b.source !== 'history') lines.push(`Parent from ${b.source === 'graphite' ? 'Graphite' : 'PR base'}`);
     lines.push(inView ? 'Click to spotlight' : 'Click to view this stack');
@@ -1038,9 +1082,16 @@
         ${body ? `<div class="dr-body">${richText(body)}</div>` : ''}
         ${co ? `<div class="coauthors">${co}</div>` : ''}
         ${SEG.has(c.hash) ? stackViewHtml(SEG.get(c.hash)) : ''}
+        ${prStatusHtml(branchPr(c))}
         ${files}
       </div>
     </section>`;
+  }
+
+  /** The PR of the branch a commit is on. */
+  function branchPr(c) {
+    const branch = SEG.get(c.hash)?.branch;
+    return branch?.pr || S.prs?.[branch?.name ?? G.rows[rowOf.get(c.hash)]?.alloc.name];
   }
 
   function stackViewHtml(cur) {
@@ -1247,7 +1298,7 @@
       const b = seg.branch;
       const pr = b.pr || S.prs?.[b.name];
       const stackRows = `<dt>Stack</dt><dd><span class="ldot" style="--c: var(--lane-${seg.color})"></span>${esc(b.name)} · ${seg.level} of ${seg.total}</dd>
-        ${pr ? `<dt>PR</dt><dd>#${pr.number}${pr.state ? ` · <span class="prs ${pr.state}">${PR_LABEL[pr.state]}</span>` : ''}</dd>` : ''}
+        ${pr ? `<dt>PR</dt><dd>#${pr.number}${pr.state ? ` · <span class="prs ${pr.state}">${PR_LABEL[pr.state]}</span>` : ''}${prMarks(pr)}</dd>` : ''}
         <dt>Based on</dt><dd>${esc(b.parent)}${b.needsRestack ? ' · <span class="warn-t">needs restack</span>' : ''}</dd>`;
       return `<div class="hc-head" style="--glow:${glow}">${avatar(c.author, c.email, ai)}<div class="hc-who"><div class="hc-name">${esc(c.author)}</div><div class="hc-sub">${sub}</div></div></div>
       <dl class="hc-body">

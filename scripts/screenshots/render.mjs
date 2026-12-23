@@ -49,6 +49,14 @@ async function stateFor(ref, mode) {
   const commits = await git.readLog('git', repo, rev, 200, refs.byCommit);
   const total = await git.countCommits('git', repo, rev);
   const st = await stacks.computeStacks('git', repo, refs, stacks.detectTrunk(refs), new Map());
+  // Stands in for what GitHub would report.
+  const statuses = {
+    'billing/models': { review: 'approved', checks: { state: 'passing', total: 6, pending: 0, failing: [] } },
+    'billing/api': { checks: { state: 'failing', total: 6, pending: 0, failing: [{ name: 'contract-tests' }] } },
+    'billing/ui': { checks: { state: 'pending', total: 6, pending: 2, failing: [] } },
+    'feat/dark-mode': { review: 'changes', checks: { state: 'passing', total: 6, pending: 0, failing: [] } },
+  };
+  for (const [branch, status] of Object.entries(statuses)) if (st.prs[branch]) Object.assign(st.prs[branch], status);
   const remote = await git.readRemote('git', repo);
   const details = {};
   for (const c of commits) details[c.hash] = await git.readChanges('git', repo, c.hash, c.parents[0]);

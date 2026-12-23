@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { parseStatuses, statusQuery } from './checks';
 import type { RemoteInfo } from './git';
 import type { PrInfo } from './stacks';
 
@@ -21,16 +22,29 @@ export interface GitHubPrs {
   prs: Map<string, PrInfo>;
 }
 
-/** Reads the repository's PRs, keyed by head branch. Throws if a request fails. */
-export async function fetchGitHubPrs(remote: RemoteInfo, interactive: boolean): Promise<GitHubPrs> {
+const MAX_STATUSES = 40;
+
+/**
+ * Reads the repository's PRs, keyed by head branch. Open PRs whose branch is in `branches` also get
+ * their CI and review status, which can take GitHub several seconds, so `onListed` is given the PRs
+ * as soon as they're known. Throws if a request fails.
+ */
+export async function fetchGitHubPrs(
+  remote: RemoteInfo,
+  branches: string[],
+  interactive: boolean,
+  onListed: (prs: Map<string, PrInfo>) => void
+): Promise<GitHubPrs> {
   const prs = new Map<string, PrInfo>();
   if (remote.kind !== 'github' || remote.host !== 'github.com') return { connected: false, prs };
   const session = await githubSession(interactive);
   if (!session) return { connected: false, prs };
 
   const fullName = `${remote.owner}/${remote.repo}`;
-  const request = async (query: string) => {
-    const res = await fetch(`https://api.github.com/repos/${fullName}/pulls?${query}`, {
+  const request = async (path: string, body?: unknown) => {
+    const res = await fetch(`https://api.github.com/${path}`, {
+      method: body ? 'POST' : 'GET',
+      body: body ? JSON.stringify(body) : undefined,
       headers: {
         Authorization: `Bearer ${session.accessToken}`,
         Accept: 'application/vnd.github+json',
@@ -39,12 +53,12 @@ export async function fetchGitHubPrs(remote: RemoteInfo, interactive: boolean): 
       },
     });
     if (!res.ok) throw new Error(`GitHub API ${res.status}`);
-    return (await res.json()) as any[];
+    return (await res.json()) as any;
   };
 
   const [open, closed] = await Promise.all([
-    request('state=open&per_page=100'),
-    request('state=closed&sort=updated&direction=desc&per_page=50'),
+    request(`repos/${fullName}/pulls?state=open&per_page=100`),
+    request(`repos/${fullName}/pulls?state=closed&sort=updated&direction=desc&per_page=50`),
   ]);
   for (const p of [...closed, ...open]) {
     if (p?.head?.repo?.full_name && p.head.repo.full_name.toLowerCase() !== fullName.toLowerCase()) continue;
@@ -59,5 +73,19 @@ export async function fetchGitHubPrs(remote: RemoteInfo, interactive: boolean): 
     });
   }
 
+  const local = new Set(branches);
+  const live = [...prs]
+    .filter(([branch, pr]) => local.has(branch) && (pr.state === 'open' || pr.state === 'draft'))
+    .map(([, pr]) => pr)
+    .slice(0, MAX_STATUSES);
+  if (live.length) {
+    onListed(new Map([...prs].map(([branch, pr]) => [branch, { ...pr }])));
+    const { data } = await request('graphql', {
+      query: statusQuery(live.map((pr) => pr.number)),
+      variables: { owner: remote.owner, repo: remote.repo },
+    });
+    const statuses = parseStatuses(data?.repository);
+    for (const pr of live) Object.assign(pr, statuses.get(pr.number));
+  }
   return { connected: true, prs };
 }
