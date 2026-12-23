@@ -2,7 +2,6 @@
 
 A commit graph for VS Code and Cursor that shows branch lanes, stacked PRs and conventional commits.
 
-[![VS Marketplace](https://img.shields.io/visual-studio-marketplace/v/gistry.gistry?label=VS%20Marketplace&color=4b8bf5)](https://marketplace.visualstudio.com/items?itemName=gistry.gistry)
 [![Open VSX](https://img.shields.io/open-vsx/v/gistry/gistry?label=Open%20VSX&color=a68bfa)](https://open-vsx.org/extension/gistry/gistry)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4cc38a)](LICENSE)
 
