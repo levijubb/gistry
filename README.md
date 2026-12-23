@@ -53,7 +53,7 @@ Requires VS Code 1.85+ or a compatible editor (Cursor, VSCodium, Windsurf) with 
 
 ## Privacy
 
-Gistry runs `git` locally and sends no telemetry. The only network requests are for avatars and, when you're signed in to GitHub, PR data for github.com repositories. Both can be turned off above.
+Gistry runs `git` locally and sends no telemetry. It keeps a copy of the last history you viewed in the editor's local storage, so it can open instantly. The only network requests are for avatars and, when you're signed in to GitHub, PR data for github.com repositories. Both can be turned off above.
 
 ---
 

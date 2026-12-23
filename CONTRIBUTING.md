@@ -23,7 +23,7 @@ Then press **F5** in VS Code or Cursor. This starts `tsc --watch` and opens an *
 | `npm run check`     | Lint + typecheck + all tests. Run it before opening a PR.                                                         |
 | `npm run package`   | Build `gistry-<version>.vsix` to install locally with `code --install-extension` or `cursor --install-extension`. |
 
-Keep `git.ts` and `stacks.ts` free of `vscode` imports so they stay unit-testable.
+Keep `git.ts`, `stacks.ts` and `snapshot.ts` free of `vscode` imports so they stay unit-testable.
 
 ## Commits and pull requests
 

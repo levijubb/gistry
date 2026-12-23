@@ -202,6 +202,9 @@ body[data-mode='view'] .icon-btn { display: none; }
 
 .row {
   height: 34px;
+  /* Rows that are scrolled out of view cost nothing to lay out or paint. */
+  content-visibility: auto;
+  contain-intrinsic-height: 34px;
   display: flex;
   align-items: center;
   gap: 14px;
@@ -386,17 +389,13 @@ body { --sk: color-mix(in srgb, var(--text) 7%, transparent); --sk-dot: color-mi
 .ref-btn.ghost { width: 96px; pointer-events: none; }
 .ref-btn.ghost::before { content: ''; width: 100%; height: 8px; border-radius: 4px; background: var(--sk); }
 
-/* First paint of a history (and switching branch): rows settle in top to bottom. */
+/* First paint of a history without a snapshot, and switching branch. Short, so it never holds up reading. */
 @keyframes fade { from { opacity: 0; } }
 @keyframes settle { from { opacity: 0; transform: translateY(4px); } }
-.card.enter .rows > .row {
-  animation: settle 0.38s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
-  animation-delay: calc(var(--i, 18) * 14ms);
-}
-.card.enter .graph { animation: fade 0.5s ease-out both; }
+.card.enter .list,
 .card.enter .branches,
 .card.enter .count,
-.card.enter .ref-btn .label { animation: fade 0.3s ease-out both; }
+.card.enter .ref-btn .label { animation: fade 0.12s ease-out both; }
 .card.enter .empty > div { animation: settle 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 
 .empty {
