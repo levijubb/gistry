@@ -23,6 +23,8 @@ Then press **F5** in VS Code or Cursor. This starts `tsc --watch` and opens an *
 | `npm run check`     | Lint + typecheck + all tests. Run it before opening a PR.                                                         |
 | `npm run package`   | Build `gistry-<version>.vsix` to install locally with `code --install-extension` or `cursor --install-extension`. |
 
+CI runs the tests on Linux and Windows only, so run `npm run check` on macOS before merging.
+
 Keep `git.ts`, `stacks.ts`, `checks.ts`, `visits.ts` and `snapshot.ts` free of `vscode` imports so they stay unit-testable.
 
 ## Commits and pull requests
@@ -66,7 +68,7 @@ git commit --allow-empty -m "chore: release 1.0.0" -m "Release-As: 1.0.0"
    1. **General → Pull Requests:** allow rebase merging only. release-please reads each conventional commit from `main`, so squash merging (which collapses them) and merge commits must be off.
    2. **Actions → General → Workflow permissions:** keep the default `GITHUB_TOKEN` read-only and tick _Allow GitHub Actions to create and approve pull requests_, so release-please can open the release PR.
    3. **Environments:** create `release` and limit deployments to the `main` branch. `release.yml` deploys to it, and the trusted-publisher policies below refer to it by name.
-   4. _Recommended:_ add a branch ruleset for `main` that requires a pull request, allows only rebase merges, blocks force-pushes and deletion, and requires the CI checks (`Lint, typecheck & package`, the three `Test (…)` jobs and `Conventional commits`). Under **Advanced Security**, turn on private vulnerability reporting, Dependabot alerts and Dependabot security updates.
+   4. _Recommended:_ add a branch ruleset for `main` that requires a pull request, allows only rebase merges, blocks force-pushes and deletion, and requires the CI checks (`Lint, typecheck & package`, both `Test (…)` jobs and `Conventional commits`). Under **Advanced Security**, turn on private vulnerability reporting, Dependabot alerts and Dependabot security updates.
 2. **VS Code Marketplace.** Sign in at [marketplace.visualstudio.com/manage](https://marketplace.visualstudio.com/manage) and create the publisher `gistry`. It must match `publisher` in `package.json`. Then add a **Trusted Publishing** policy with:
    - Repository owner: `levijubb`
    - Repository: `gistry`
