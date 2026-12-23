@@ -1,3 +1,4 @@
+import type { PrChecks, ReviewState } from './checks';
 import { type RefSnapshot, runGit } from './git';
 
 export type PrState = 'open' | 'draft' | 'merged' | 'closed';
@@ -8,6 +9,9 @@ export interface PrInfo {
   state?: PrState;
   url?: string;
   base?: string;
+  /** CI status and review decision of an open PR, when connected to GitHub. */
+  checks?: PrChecks;
+  review?: ReviewState;
 }
 
 export interface StackBranch {

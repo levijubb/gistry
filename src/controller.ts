@@ -22,6 +22,8 @@ import { inlineJson, readSnapshot, type Snapshot, writeSnapshot } from './snapsh
 import { computeStacks, detectTrunk, type PrInfo, type StackResult } from './stacks';
 
 const PR_TTL = 2 * 60 * 1000;
+/** How often to check PRs while some of their CI is still running. */
+const PR_TTL_PENDING = 30 * 1000;
 /** How long the first commits may wait for stacks and totals, so that they usually arrive together. */
 const EXTRAS_GRACE = 60;
 const SEARCH_LIMIT = 200;
@@ -576,13 +578,26 @@ export class HistoryController implements vscode.Disposable {
     if (!remote || !refs || !this.prsEnabled()) return;
     if (forge.loading && !interactive) return;
     clearTimeout(this.prTimer);
-    const wait = forge.at + PR_TTL - Date.now();
+    const running = [...forge.prs.values()].some((pr) => pr.checks?.state === 'pending');
+    const wait = forge.at + (running ? PR_TTL_PENDING : PR_TTL) - Date.now();
     if (wait > 0 && !interactive) {
       if (this.looking && forge.connected) this.prTimer = setTimeout(() => this.refreshPrs(), wait);
       return;
     }
     forge.loading = true;
-    fetchGitHubPrs(remote, interactive)
+    const onListed = (prs: Map<string, PrInfo>) => {
+      if (forge !== this.forge) return;
+      // Until the new statuses arrive, the last known ones are better than none.
+      for (const [branch, pr] of prs) {
+        const last = forge.prs.get(branch);
+        if (last?.number === pr.number && last.state === pr.state) {
+          Object.assign(pr, { checks: last.checks, review: last.review });
+        }
+      }
+      Object.assign(forge, { connected: true, prs });
+      void this.reload();
+    };
+    fetchGitHubPrs(remote, refs.branches, interactive, onListed)
       .then(
         ({ connected, prs }) => Object.assign(forge, { connected, prs }),
         () => {} // Offline or rate limited: keep showing what we have.

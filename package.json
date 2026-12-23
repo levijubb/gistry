@@ -188,7 +188,7 @@
         "gistry.github.pullRequests": {
           "type": "boolean",
           "default": true,
-          "description": "Show pull request numbers, status and stacked-PR bases from GitHub. Uses your existing GitHub sign-in in the editor; never prompts unless you click “Connect GitHub”."
+          "description": "Show pull request numbers, status, CI checks, reviews and stacked-PR bases from GitHub. Uses your existing GitHub sign-in in the editor; never prompts unless you click “Connect GitHub”."
         }
       }
     },

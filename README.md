@@ -14,6 +14,8 @@ A commit graph for VS Code and Cursor that shows branch lanes, stacked PRs and c
 
 Stacks are detected from [Graphite](https://graphite.dev) metadata, GitHub PR base branches or branch history. Each PR gets its own color along the lane and a `1/3`-style pill. The details drawer shows the whole stack with PR status, and flags branches that need a restack.
 
+When you're signed in to GitHub, open PRs also show whether their CI is passing, failing or running, and whether they've been approved. The drawer links to the checks that failed.
+
 ## Conventional commits
 
 ![Commits tagged feat, fix, refactor, docs, perf and merge, in an aligned column with scopes. The drawer shows a breaking change](docs/images/conventional.png)
@@ -53,7 +55,7 @@ Requires VS Code 1.85+ or a compatible editor (Cursor, VSCodium, Windsurf) with 
 | ---------------------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
 | `gistry.avatars`             | `remote` | `remote` loads author photos from GitHub or Gravatar. `initials` makes no network requests.                  |
 | `gistry.pageSize`            | `200`    | Commits to load at a time. More load as you scroll.                                                          |
-| `gistry.github.pullRequests` | `true`   | Show PR status and stack bases from GitHub, using your existing GitHub sign-in. Never prompts on its own.    |
+| `gistry.github.pullRequests` | `true`   | Show PR status, CI, reviews and stack bases from GitHub, using your existing GitHub sign-in. Never prompts on its own.    |
 
 ## Privacy
 
