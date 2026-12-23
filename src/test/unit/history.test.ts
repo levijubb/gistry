@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, test } from 'node:test';
-import { childrenFirst, readLog, readRefs } from '../../git';
+import { childrenFirst, parseSearch, readLog, readRefs, searchLog } from '../../git';
 import { TestRepo } from './repo';
 
 let repo: TestRepo;
@@ -68,5 +68,74 @@ describe('commit order', () => {
     assert.deepEqual(order([c('b', 'a'), c('d', 'b'), c('c', 'b'), c('a')]), ['d', 'c', 'b', 'a']);
     const fine = [c('d', 'b'), c('c', 'b'), c('b', 'a'), c('a')];
     assert.equal(childrenFirst(fine), fine);
+  });
+});
+
+describe('parseSearch', () => {
+  test('separates fields, quotes and plain words', () => {
+    assert.deepEqual(parseSearch('Fix author:"Mia Chen" upload file:src/Api.ts "two words"'), {
+      text: ['fix', 'upload', 'two words'],
+      author: ['mia chen'],
+      file: ['src/Api.ts'],
+    });
+  });
+
+  test('ignores a field that has no value yet', () => {
+    assert.deepEqual(parseSearch('fix author:'), { text: ['fix'], author: [], file: [] });
+  });
+});
+
+describe('searchLog', () => {
+  const search = async (query: string, revs = ['HEAD'], limit = 50) => {
+    const { commits, truncated } = await searchLog('git', repo.dir, revs, parseSearch(query), limit, new Map());
+    return { found: commits.map((c) => c.subject), truncated };
+  };
+
+  beforeEach(() => {
+    repo.commit('feat: upload files', { author: 'Mia', file: 'src/upload/index.ts' });
+    repo.commit('fix: retry uploads', { author: 'Sam', file: 'src/upload/retry.ts' });
+    repo.commit('docs: explain retries', { author: 'Mia', file: 'app/[id]/page.tsx' });
+  });
+
+  test('matches every word against the message or author', async () => {
+    assert.deepEqual((await search('UPLOAD')).found, ['fix: retry uploads', 'feat: upload files']);
+    assert.deepEqual((await search('mia upload')).found, ['feat: upload files']);
+    assert.deepEqual((await search('author:sam')).found, ['fix: retry uploads']);
+    assert.deepEqual((await search('nothing')).found, []);
+  });
+
+  test('matches file paths, literally and ignoring case', async () => {
+    assert.deepEqual((await search('file:RETRY')).found, ['fix: retry uploads']);
+    assert.deepEqual((await search('file:[id]')).found, ['docs: explain retries']);
+    assert.deepEqual((await search('author:mia file:upload')).found, ['feat: upload files']);
+  });
+
+  test('treats a word that looks like a path as a file too', async () => {
+    assert.deepEqual((await search('src/upload')).found, ['fix: retry uploads', 'feat: upload files']);
+    assert.deepEqual((await search('page.tsx')).found, ['docs: explain retries']);
+  });
+
+  test('finds a SHA, even outside the history being searched', async () => {
+    repo.git('checkout', '-q', '-b', 'side');
+    const hash = repo.commit('only on side');
+    assert.deepEqual((await search(hash.slice(0, 8), ['main'])).found, ['only on side']);
+  });
+
+  test('stops at the limit and says so', async () => {
+    assert.deepEqual(await search('author:example.com', ['HEAD'], 2), {
+      found: ['docs: explain retries', 'fix: retry uploads'],
+      truncated: true,
+    });
+  });
+
+  test('ends quietly when aborted', async () => {
+    const abort = new AbortController();
+    const run = searchLog('git', repo.dir, ['HEAD'], parseSearch('src/upload'), 5, new Map(), abort.signal);
+    abort.abort();
+    await run;
+  });
+
+  test('reports git errors', async () => {
+    await assert.rejects(search('fix', ['no-such-branch']), /no-such-branch/);
   });
 });

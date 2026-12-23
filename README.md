@@ -26,6 +26,10 @@ Stacks are detected from [Graphite](https://graphite.dev) metadata, GitHub PR ba
 
 Hover or click a PR, branch, commit type or scope in the legend to highlight its commits. Everything else fades back.
 
+## Search
+
+Press <kbd>/</kbd> or <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> to search the whole history by message, author, SHA or file path. Narrow it down with `author:mia` or `file:src/api`, then press <kbd>Enter</kbd> to show a result in the graph.
+
 ## Also
 
 - **Click a commit** to see its message, co-authors and changed files. Click a file to open its diff.

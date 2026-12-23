@@ -983,3 +983,51 @@ button.sv-row:hover { background: var(--hover); color: var(--text); }
   background: color-mix(in srgb, var(--text) 9%, transparent);
   color: var(--text);
 }
+
+.searchbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 38px;
+  padding: 0 11px 0 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-dim);
+}
+body[data-mode='view'] .searchbar { padding: 0 8px 0 12px; }
+.searchbar > svg { flex: none; }
+.searchbar input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--text);
+  background: none;
+  border: 0;
+  padding: 0;
+  outline: none;
+  text-overflow: ellipsis;
+}
+.searchbar input::placeholder { color: var(--text-faint); }
+.searchbar .icon-btn { display: grid; width: 24px; height: 24px; background: none; }
+.searchbar .icon-btn:hover { background: var(--hover); }
+.found-n { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.row.found::before {
+  content: '';
+  position: absolute;
+  left: 12.5px;
+  top: 13.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sk-dot);
+}
+.row.found.sel::before { background: var(--lane-0); }
+.rows .row.found { padding-left: 34px; }
+mark {
+  color: inherit;
+  background: color-mix(in srgb, var(--lane-7) 34%, transparent);
+  border-radius: 3px;
+}
+.dr-meta .sha.plain { font-family: inherit; font-size: 12px; }

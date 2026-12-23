@@ -147,11 +147,12 @@ suite('History', () => {
   suite('in a repository', () => {
     let repo: TestRepo;
     let view: TestView;
+    let hashes: string[];
     let opened: Repository;
 
     setup(async () => {
       repo = new TestRepo();
-      repo.commitMany(230);
+      hashes = repo.commitMany(230);
       const found = await api.openRepository(vscode.Uri.file(realpathSync.native(repo.dir)));
       assert.ok(found, 'the Git extension should open the test repository');
       opened = found;
@@ -173,6 +174,18 @@ suite('History', () => {
       const root = opened.rootUri.fsPath;
       assert.ok(!api.repositories.some((r) => r.rootUri.fsPath === root), 'the test repository should be closed');
       await rm(repo.dir, { recursive: true, force: true, maxRetries: 10 }).catch(() => {}); // It's only a temporary folder.
+    });
+
+    test('searches past the loaded page and shows a result in the graph', async () => {
+      view.send({ type: 'search', id: 1, query: 'number 3 author:ada file:f3.txt' });
+      const results = await view.next('results', (m) => m.id === 1 && m.done);
+      assert.deepEqual(
+        results.commits.map((c: any) => c.hash),
+        [hashes[3]]
+      );
+      view.send({ type: 'reveal', hash: hashes[3] });
+      const state = await view.next('state', (m) => m.commits.length > 200);
+      assert.ok(state.commits.some((c: any) => c.hash === hashes[3]));
     });
 
     test('picks up new commits and branches', async () => {

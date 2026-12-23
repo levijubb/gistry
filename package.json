@@ -68,6 +68,12 @@
         "icon": "$(link-external)"
       },
       {
+        "command": "gistry.search",
+        "title": "Search Commits",
+        "category": "Gistry",
+        "icon": "$(search)"
+      },
+      {
         "command": "gistry.refresh",
         "title": "Refresh Commit History",
         "category": "Gistry",
@@ -90,17 +96,30 @@
         "title": "Checkout Commit (Detached)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "gistry.search",
+        "key": "ctrl+f",
+        "mac": "cmd+f",
+        "when": "focusedView == 'gistry.history' || activeWebviewPanelId == 'gistry.panel'"
+      }
+    ],
     "menus": {
       "view/title": [
         {
-          "command": "gistry.refresh",
+          "command": "gistry.search",
           "when": "view == gistry.history",
           "group": "navigation@1"
         },
         {
-          "command": "gistry.openInEditor",
+          "command": "gistry.refresh",
           "when": "view == gistry.history",
           "group": "navigation@2"
+        },
+        {
+          "command": "gistry.openInEditor",
+          "when": "view == gistry.history",
+          "group": "navigation@3"
         }
       ],
       "webview/context": [

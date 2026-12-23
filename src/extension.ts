@@ -50,6 +50,7 @@ export function activate(ctx: vscode.ExtensionContext) {
         {
           webview: p.webview,
           isVisible: () => p.visible,
+          isActive: () => p.active,
           onDidChangeVisible: p.onDidChangeViewState,
           close: () => p.dispose(),
         },
@@ -59,6 +60,12 @@ export function activate(ctx: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('gistry.focus', () => vscode.commands.executeCommand('gistry.history.focus')),
+    vscode.commands.registerCommand('gistry.search', async () => {
+      const active = [...controllers].find((c) => c.isActivePanel);
+      if (active) return active.openSearch();
+      await vscode.commands.executeCommand('gistry.history.focus');
+      [...controllers].find((c) => c.mode === 'view')?.openSearch();
+    }),
     vscode.commands.registerCommand('gistry.refresh', () => controllers.forEach((c) => c.refresh())),
     vscode.commands.registerCommand('gistry.copySha', (a) => api && commitCommand(api, 'copySha', a)),
     vscode.commands.registerCommand('gistry.copyMessage', (a) => api && commitCommand(api, 'copyMessage', a)),
