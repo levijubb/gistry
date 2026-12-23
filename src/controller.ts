@@ -325,8 +325,8 @@ export class HistoryController implements vscode.Disposable {
     if (this.stackCache?.key === key) return this.stackCache.result;
     let result: StackResult;
     try {
-      const trunk = (await detectTrunk(gitPath, root, refs.branches, headName)) ?? '';
-      result = trunk ? await computeStacks(gitPath, root, refs.tips, trunk, prs) : { trunk, stacks: [], prs: {} };
+      const trunk = detectTrunk(refs) ?? '';
+      result = trunk ? await computeStacks(gitPath, root, refs, trunk, prs) : { trunk, stacks: [], prs: {} };
     } catch {
       result = { trunk: '', stacks: [], prs: {} };
     }
