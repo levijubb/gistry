@@ -1,335 +1,592 @@
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { avatarUrl, countCommits, type RemoteInfo, readChanges, readLog, readRefs, readRemote, runGit } from './git';
+import {
+  avatarUrl,
+  type CommitInfo,
+  countCommits,
+  type RefSnapshot,
+  type RemoteInfo,
+  readChanges,
+  readLog,
+  readRefs,
+  readRemote,
+  runGit,
+} from './git';
 import type { API, Repository } from './gitApi';
-import { fetchGitHubPrs } from './github';
+import { fetchGitHubPrs, type GitHubPrs } from './github';
+import { inlineJson, readSnapshot, type Snapshot, writeSnapshot } from './snapshot';
 import { computeStacks, detectTrunk, type PrInfo, type StackResult } from './stacks';
 
 const PR_TTL = 2 * 60 * 1000;
+/** How long the first commits may wait for stacks and totals, so that they usually arrive together. */
+const EXTRAS_GRACE = 60;
 
 export const ALL_BRANCHES = '__all__';
 
+const GIT_PATH_KEY = 'gistry.gitPath';
+
 type Mode = 'view' | 'panel';
+
+/** The view or panel a controller draws into. */
+export interface Host {
+  readonly webview: vscode.Webview;
+  isVisible(): boolean;
+  readonly onDidChangeVisible: vscode.Event<unknown>;
+  close?(): void;
+}
+
+/** Everything the webview needs to draw a history. */
+interface HistoryState {
+  type: 'state';
+  repo: { root: string; name: string };
+  repos: { root: string; name: string }[];
+  branches: string[];
+  selected: { value: string | null; label: string; mainName: string | null };
+  head: { name: string | null; commit: string };
+  tipIsHead: boolean;
+  commits: CommitInfo[];
+  /** Null until it has been counted. */
+  total: number | null;
+  hasMore: boolean;
+  uncommitted: number;
+  avatars: Record<string, string>;
+  trunk: string;
+  stacks: StackResult['stacks'];
+  prs: StackResult['prs'];
+  remote: Pick<RemoteInfo, 'kind' | 'web' | 'prUrl'> | null;
+  github: { available: boolean; connected: boolean };
+}
+
+/** The choices and GitHub data that decide what a history looks like, held still while it loads. */
+interface View {
+  ref: string | null;
+  limit: number;
+  connected: boolean;
+  prs: Map<string, PrInfo>;
+}
+
+interface Saved {
+  history: HistoryState;
+  prs: [string, PrInfo][];
+}
+
+const NO_STACKS: StackResult = { trunk: '', stacks: [], prs: {} };
+
+const delay = (ms: number) => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ms));
 
 // Painted with the very first frame, before main.js has loaded, so the view never flashes
 // blank. main.js adopts this markup instead of re-rendering it (see skeletonHtml there).
 const BOOT_SHELL = `<div class="shell"><div class="card"><header class="hdr"><span class="title">Commit History</span><span class="spacer"></span><span class="ref-btn ghost" aria-hidden="true"></span></header><div class="scroller"><div class="skel" aria-hidden="true">${'<div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>'.repeat(14)}</div></div></div></div>`;
 
 export class HistoryController implements vscode.Disposable {
+  /**
+   * The repository on screen. Reading history needs only this and `gitPath`, so it doesn't wait for
+   * the Git extension, which can take seconds to start and scan the workspace.
+   */
+  private root: string | undefined;
+  private gitPath: string | undefined;
+  /** The Git extension's handle on `root`, once it has opened it. */
   private repo: Repository | undefined;
+  private api: API | undefined;
+  private gitOff = false;
+
   private ref: string | null = null;
   private limit: number;
-  private sig = '';
-  private uncommitted = -1;
+  /** Identifies what's on screen; empty when it must be read again. */
+  private signature = '';
+  private uncommitted = 0;
+  /** Whether `repo` has finished a full `git status` since it was opened. */
+  private statusRead: 'no' | 'reading' | 'yes' = 'no';
+  private reposKey = '';
   private busy = false;
-  private pending: { force: boolean } | undefined;
+  private pending = false;
   private ready = false;
+  private looking = false;
   private timer: NodeJS.Timeout | undefined;
+  private prTimer: NodeJS.Timeout | undefined;
+  private saveTimer: NodeJS.Timeout | undefined;
+  private snapshot: Snapshot<Saved> | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private repoDisposables: vscode.Disposable[] = [];
-  private remote: { root: string; info: RemoteInfo | undefined } | undefined;
-  private prCache:
-    | { root: string; at: number; connected: boolean; prs: Map<string, PrInfo>; version: number; inflight?: boolean }
-    | undefined;
+
+  private refs: RefSnapshot | undefined;
+  private remote: RemoteInfo | undefined;
+  private remoteRead: Promise<void> | undefined;
+  private forge: GitHubPrs & { at: number; loading: boolean } = this.noForge();
   private stackCache: { key: string; result: StackResult } | undefined;
-  /** Undefined while Git is disabled or not installed; see attach(). */
-  private api: API | undefined;
 
   constructor(
-    private readonly webview: vscode.Webview,
+    private readonly host: Host,
     private readonly ctx: vscode.ExtensionContext,
-    api: API | undefined,
-    private readonly mode: Mode,
-    private readonly onClose?: () => void
+    /** Resolves to undefined if Git is disabled or missing; attach() is called if that changes. */
+    private readonly git: Promise<API | undefined>,
+    private readonly mode: Mode
   ) {
+    const { webview } = host;
     this.limit = this.pageSize();
+    const gitPath = ctx.globalState.get<string>(GIT_PATH_KEY);
+    // On Linux it's usually just `git`, to be found on the PATH.
+    const installed = gitPath && (!path.isAbsolute(gitPath) || existsSync(gitPath));
+    if (installed && this.gitEnabled()) this.gitPath = gitPath;
+
     webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(ctx.extensionUri, 'media')],
     };
-    webview.html = this.html();
+    this.setRoot(this.gitPath ? this.guessRoot() : undefined);
+    webview.html = this.html(this.restore());
 
     this.disposables.push(
       webview.onDidReceiveMessage((m) => this.onMessage(m)),
+      host.onDidChangeVisible(() => this.updateLooking()),
+      vscode.window.onDidChangeWindowState(() => this.updateLooking()),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
-        if (!this.repo) this.reload(true);
+        if (!this.root) this.reload();
       }),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('gistry')) {
-          this.limit = Math.max(this.limit, this.pageSize());
-          this.reload(true);
-        }
+        if (!e.affectsConfiguration('gistry')) return;
+        this.limit = Math.max(this.limit, this.pageSize());
+        this.refresh();
       })
     );
-    if (api) this.attach(api, false);
+    this.updateLooking();
+    void git.then((api) => {
+      if (api) this.attach(api);
+      else if (!this.api) {
+        this.gitOff = true;
+        this.reload();
+      }
+    });
   }
 
-  /** Connects to the Git API (at construction, or later once Git becomes enabled). */
-  attach(api: API, load = true) {
+  /** Connects to the Git API, which adds live updates, diffs and the list of repositories. */
+  attach(api: API) {
     if (this.api) return;
     this.api = api;
+    this.gitOff = false;
+    this.gitPath = api.git.path;
+    void this.ctx.globalState.update(GIT_PATH_KEY, api.git.path);
     this.disposables.push(
-      api.onDidOpenRepository(() => {
-        if (!this.repo) this.selectRepo(this.pickRepo());
-      }),
-      api.onDidChangeState(() => this.reload(true)),
+      api.onDidOpenRepository(() => this.bind()),
+      api.onDidChangeState(() => this.bind()),
       api.onDidCloseRepository((r) => {
         if (r === this.repo) this.selectRepo(this.pickRepo());
+        else this.reload();
       })
     );
-    this.selectRepo(this.pickRepo(), load);
+    this.bind();
   }
 
   dispose() {
-    clearTimeout(this.timer);
+    this.ready = false;
+    this.setLooking(false);
+    for (const t of [this.timer, this.prTimer, this.saveTimer]) clearTimeout(t);
     this.repoDisposables.forEach((d) => d.dispose());
     this.disposables.forEach((d) => d.dispose());
   }
 
-  get root(): string | undefined {
-    return this.repo?.rootUri.fsPath;
-  }
-
   refresh() {
-    this.reload(true);
+    this.signature = '';
+    this.remoteRead = undefined;
+    this.forge.at = 0;
+    this.reload();
   }
 
   private pageSize() {
     return Math.max(20, vscode.workspace.getConfiguration('gistry').get<number>('pageSize', 200));
   }
 
+  private gitEnabled() {
+    return vscode.workspace.getConfiguration('git').get<boolean>('enabled', true);
+  }
+
+  /** Finds a repository without the Git extension: the active file's workspace folder, or the first one that has one. */
+  private guessRoot(): string | undefined {
+    const editor = vscode.window.activeTextEditor;
+    const active = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    return [...(active ? [active] : []), ...(vscode.workspace.workspaceFolders ?? [])]
+      .filter((f) => f.uri.scheme === 'file')
+      .map((f) => f.uri.fsPath)
+      .find((dir) => existsSync(path.join(dir, '.git')));
+  }
+
   private pickRepo(): Repository | undefined {
     if (!this.api) return undefined;
     const editor = vscode.window.activeTextEditor;
-    if (editor) {
-      const r = this.api.getRepository(editor.document.uri);
-      if (r) return r;
-    }
-    return this.api.repositories[0];
+    const active = editor && this.api.getRepository(editor.document.uri);
+    return active ?? this.api.repositories[0];
   }
 
-  private selectRepo(repo: Repository | undefined, load = true) {
+  /** Matches `root` to the Git extension's repositories, which open one by one after startup. */
+  private bind() {
+    const api = this.api;
+    if (!api) return;
+    if (!this.repo) {
+      const match = api.repositories.find((r) => r.rootUri.fsPath === this.root);
+      if (match) this.watch(match);
+      else if (!this.root || (api.state === 'initialized' && api.repositories.length)) {
+        return this.selectRepo(this.pickRepo());
+      }
+    }
+    this.reload();
+  }
+
+  private selectRepo(repo: Repository | undefined) {
+    this.watch(repo);
+    this.setRoot(repo?.rootUri.fsPath);
+    this.reload();
+  }
+
+  private watch(repo: Repository | undefined) {
     this.repoDisposables.forEach((d) => d.dispose());
     this.repoDisposables = [];
     this.repo = repo;
-    this.sig = '';
-    this.uncommitted = -1;
+    this.statusRead = 'no';
+    if (!repo) return;
+    this.repoDisposables.push(
+      repo.state.onDidChange(() => {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => this.reload(), 120);
+      })
+    );
+  }
+
+  private setRoot(root: string | undefined) {
+    this.setLooking(false);
+    clearTimeout(this.saveTimer);
+    this.snapshot = undefined;
+    this.root = root;
+    this.signature = '';
+    this.uncommitted = 0;
     this.limit = this.pageSize();
+    this.refs = undefined;
     this.remote = undefined;
-    this.prCache = undefined;
+    this.remoteRead = undefined;
+    this.forge = this.noForge();
     this.stackCache = undefined;
-    this.ref = repo ? this.ctx.workspaceState.get<string | null>(this.refKey(), null) : null;
-    if (repo) {
-      this.repoDisposables.push(
-        repo.state.onDidChange(() => {
-          clearTimeout(this.timer);
-          this.timer = setTimeout(() => this.reload(false), 350);
-        })
-      );
-    }
-    if (load) this.reload(true);
+    this.ref = root ? this.ctx.workspaceState.get<string | null>(this.refKey(), null) : null;
+    this.updateLooking();
   }
 
   private refKey() {
-    return `gistry.ref:${this.repo?.rootUri.fsPath}`;
+    return `gistry.ref:${this.root}`;
+  }
+
+  private updateLooking() {
+    this.setLooking(this.host.isVisible() && vscode.window.state.focused);
+  }
+
+  private setLooking(looking: boolean) {
+    if (looking === this.looking || (looking && !this.root)) return;
+    this.looking = looking;
+    if (!looking) {
+      clearTimeout(this.prTimer);
+      return;
+    }
+    this.reload();
   }
 
   private post(msg: unknown) {
     if (this.ready) void this.webview.postMessage(msg);
   }
 
-  private git(args: string[]) {
-    return runGit(this.api!.git.path, this.repo!.rootUri.fsPath, args);
+  private get webview() {
+    return this.host.webview;
   }
 
-  private countUncommitted(repo: Repository): number {
-    const s = repo.state;
+  /** Undefined until the Git extension knows. */
+  private countUncommitted(): number | undefined {
+    const { repo } = this;
+    const s = repo?.state;
+    if (!s?.HEAD) return undefined;
     const set = new Set<string>();
     for (const list of [s.workingTreeChanges, s.indexChanges, s.mergeChanges, s.untrackedChanges ?? []]) {
       for (const c of list) set.add(c.uri.fsPath);
     }
+    // It reports the branch before it has listed any changes, so when it opens a repository, "none"
+    // may only mean "not yet".
+    if (!set.size && this.uncommitted && this.statusRead !== 'yes') {
+      if (this.statusRead === 'no') {
+        this.statusRead = 'reading';
+        void repo!.status().finally(() => {
+          if (repo !== this.repo) return;
+          this.statusRead = 'yes';
+          void this.reload();
+        });
+      }
+      return undefined;
+    }
     return set.size;
   }
 
-  private async reload(force: boolean) {
+  private repos() {
+    const roots = this.api?.repositories.map((r) => r.rootUri.fsPath) ?? [];
+    if (this.root && !roots.includes(this.root)) roots.unshift(this.root);
+    return roots.map((root) => ({ root, name: path.basename(root) }));
+  }
+
+  /** Reads the history again if anything it depends on changed. */
+  private async reload() {
     if (!this.ready) return;
     if (this.busy) {
-      this.pending = { force: force || !!this.pending?.force };
+      this.pending = true;
       return;
     }
     this.busy = true;
+    // Most reloads are quicker than the progress bar would be visible for.
+    let slow = false;
+    const progress = setTimeout(() => {
+      slow = true;
+      this.post({ type: 'loading' });
+    }, 200);
     try {
-      await this.load(force);
+      await this.load();
     } catch (err) {
       this.post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
+      clearTimeout(progress);
       this.busy = false;
-      const p = this.pending;
-      this.pending = undefined;
-      if (p) void this.reload(p.force);
+      if (this.pending) {
+        this.pending = false;
+        void this.reload();
+      } else if (slow) {
+        // Nothing else is sent if the history turned out to be the same.
+        this.post({ type: 'loading', done: true });
+      }
     }
   }
 
-  private async load(force: boolean) {
-    const api = this.api;
-    if (!api) {
-      this.post({ type: 'empty', reason: 'nogit', mode: this.mode });
+  private async load() {
+    const { root, gitPath } = this;
+    if (this.gitOff || !this.gitEnabled()) {
+      this.signature = '';
+      this.post({ type: 'empty', reason: 'nogit' });
       return;
     }
-    const repo = this.repo;
-    const repos = api.repositories.map((r) => ({
-      root: r.rootUri.fsPath,
-      name: path.basename(r.rootUri.fsPath),
-    }));
-
-    if (!repo) {
-      // The Git extension only reports 'initialized' after its initial repository scan, so an
-      // empty list then really means there's no repository here (not that it's still looking).
+    if (!root || !gitPath) {
+      // The Git extension only reports 'initialized' after its initial repository scan, so having
+      // no repository before then means it's still looking.
       const folders = vscode.workspace.workspaceFolders ?? [];
-      const reason = api.state !== 'initialized' ? 'loading' : folders.length ? 'norepo' : 'nofolder';
-      this.post({ type: 'empty', reason, folder: folders.length === 1 ? folders[0].name : undefined, mode: this.mode });
+      const reason = this.api?.state !== 'initialized' ? 'loading' : folders.length ? 'norepo' : 'nofolder';
+      this.post({ type: 'empty', reason, folder: folders.length === 1 ? folders[0].name : undefined });
       return;
     }
 
-    const gitPath = api.git.path;
-    const root = repo.rootUri.fsPath;
-    const head = repo.state.HEAD;
-    const uncommitted = this.countUncommitted(repo);
+    const { limit, ref: wanted } = this;
+    const readCommits = (ref: string | null) => readLog(gitPath, root, revArgs(ref), limit + 1, new Map());
+    // With nothing on screen yet the commits are certainly needed, so don't wait for the refs.
+    const early = this.signature ? undefined : readCommits(wanted).catch(() => undefined);
+
     const refs = await readRefs(gitPath, root);
-
-    const sig = [head?.name, head?.commit, this.ref, this.limit, refs.raw].join('|');
-    if (!force && sig === this.sig) {
-      if (uncommitted !== this.uncommitted) {
-        this.uncommitted = uncommitted;
-        this.post({ type: 'status', uncommitted });
-      }
-      return;
-    }
-
+    const { head } = refs;
+    if (root !== this.root) return;
+    this.refs = refs;
     if (this.ref && this.ref !== ALL_BRANCHES && !refs.branches.includes(this.ref)) {
       this.ref = null;
       void this.ctx.workspaceState.update(this.refKey(), null);
     }
 
-    if (!head?.commit) {
-      this.sig = sig;
-      this.post({
-        type: 'empty',
-        reason: 'nocommits',
-        mode: this.mode,
-        repo: { root, name: path.basename(root) },
-        repos,
-        uncommitted,
-      });
+    const uncommitted = this.countUncommitted() ?? this.uncommitted;
+    const repos = this.repos();
+    const reposKey = JSON.stringify(repos);
+    if (!head.commit) {
+      this.signature = '';
+      this.post({ type: 'empty', reason: 'nocommits' });
       return;
     }
 
-    this.post({ type: 'loading' });
+    void this.readRemote(gitPath, root).then(() => this.refreshPrs());
 
-    let revArgs: string[];
-    let label: string;
-    if (this.ref === ALL_BRANCHES) {
-      revArgs = ['--branches', 'HEAD'];
-      label = 'All branches';
-    } else if (this.ref) {
-      revArgs = [`refs/heads/${this.ref}`];
-      label = this.ref;
-    } else {
-      revArgs = ['HEAD'];
-      label = head.name ?? head.commit.slice(0, 7);
-    }
-
-    if (this.remote?.root !== root) this.remote = { root, info: await readRemote(gitPath, root) };
-    const remoteInfo = this.remote.info;
-    const forge = this.pullRequests(root, remoteInfo);
-
-    const [commits, total, stacks] = await Promise.all([
-      readLog(gitPath, root, revArgs, this.limit, refs.byCommit),
-      countCommits(gitPath, root, revArgs),
-      this.stacks(gitPath, root, refs, head.name, forge.prs, forge.version),
-    ]);
-
-    const remote = vscode.workspace.getConfiguration('gistry').get<string>('avatars', 'remote') === 'remote';
-    const avatars: Record<string, string> = {};
-    if (remote) {
-      for (const c of commits) {
-        const key = c.email.toLowerCase();
-        if (key && !avatars[key]) avatars[key] = avatarUrl(c.email);
+    const { ref, forge } = this;
+    const view: View = { ref, limit, connected: forge.connected, prs: forge.prs };
+    const signature = this.sign(refs, view);
+    if (signature === this.signature) {
+      if (uncommitted !== this.uncommitted || reposKey !== this.reposKey) {
+        this.uncommitted = uncommitted;
+        this.reposKey = reposKey;
+        this.post({ type: 'status', uncommitted, repos });
+        if (this.snapshot) {
+          Object.assign(this.snapshot.state.history, { uncommitted, repos });
+          this.saveSoon();
+        }
       }
+      return;
     }
 
-    this.sig = sig;
-    this.uncommitted = uncommitted;
-    const tipIsHead =
-      this.ref === null || this.ref === head.name || (this.ref === ALL_BRANCHES && commits[0]?.hash === head.commit);
+    const extras = Promise.all([this.stacks(gitPath, root, refs, view.prs), this.readRemote(gitPath, root)]);
+    const read = (ref === wanted && (await early)) || (await readCommits(ref));
+    const hasMore = read.length > limit;
+    const commits = hasMore ? read.slice(0, limit) : read;
+    for (const c of commits) c.refs = refs.byCommit.get(c.hash) ?? [];
+    const total = hasMore ? countCommits(gitPath, root, revArgs(ref)) : Promise.resolve(commits.length);
 
-    this.post({
-      type: 'state',
-      mode: this.mode,
+    const label = ref === ALL_BRANCHES ? 'All branches' : (ref ?? head.name ?? head.commit.slice(0, 7));
+    const base = {
+      type: 'state' as const,
       repo: { root, name: path.basename(root) },
       repos,
-      branches: refs.branches.sort((a, b) => (a === head.name ? -1 : b === head.name ? 1 : a.localeCompare(b))),
-      selected: { value: this.ref, label, mainName: this.ref === ALL_BRANCHES ? (head.name ?? null) : label },
+      branches: [...refs.branches].sort((a, b) => (a === head.name ? -1 : b === head.name ? 1 : a.localeCompare(b))),
+      selected: { value: ref, label, mainName: ref === ALL_BRANCHES ? (head.name ?? null) : label },
       head: { name: head.name ?? null, commit: head.commit },
-      tipIsHead,
+      tipIsHead: ref === null || ref === head.name || (ref === ALL_BRANCHES && commits[0]?.hash === head.commit),
       commits,
-      total,
-      hasMore: total > commits.length,
+      hasMore,
       uncommitted,
-      avatars,
+      avatars: this.avatars(commits),
+    };
+    const state = (stacks: StackResult, count: number | null): HistoryState => ({
+      ...base,
+      total: count,
       trunk: stacks.trunk,
       stacks: stacks.stacks,
       prs: stacks.prs,
-      remote: remoteInfo ? { kind: remoteInfo.kind, web: remoteInfo.web, prUrl: remoteInfo.prUrl } : null,
-      github: { available: remoteInfo?.host === 'github.com' && this.prsEnabled(), connected: forge.connected },
+      remote: this.remote ? { kind: this.remote.kind, web: this.remote.web, prUrl: this.remote.prUrl } : null,
+      github: {
+        available: this.remote?.host === 'github.com' && this.prsEnabled(),
+        connected: view.connected,
+      },
     });
+
+    const all = Promise.all([extras, total]);
+    if (!(await Promise.race([all, delay(EXTRAS_GRACE)]))) {
+      if (root !== this.root) return;
+      this.post(state(this.stackCache?.result ?? NO_STACKS, null));
+    }
+    const [[stacks], count] = await all;
+    if (root !== this.root) return;
+    const full = state(stacks, count);
+    this.post(full);
+    this.signature = signature;
+    this.uncommitted = uncommitted;
+    this.reposKey = reposKey;
+    this.save(full, refs, view);
+  }
+
+  /** Everything a history depends on. */
+  private sign(refs: RefSnapshot, view: View): string {
+    const config = [this.avatarsEnabled(), this.prsEnabled()];
+    return hash([refs.raw, view.ref, view.limit, view.connected, [...view.prs], config]);
+  }
+
+  private avatarsEnabled() {
+    return vscode.workspace.getConfiguration('gistry').get<string>('avatars', 'remote') === 'remote';
+  }
+
+  private avatars(commits: CommitInfo[]) {
+    const avatars: Record<string, string> = {};
+    if (!this.avatarsEnabled()) return avatars;
+    for (const c of commits) {
+      const key = c.email.toLowerCase();
+      if (key && !avatars[key]) avatars[key] = avatarUrl(c.email);
+    }
+    return avatars;
+  }
+
+  private readRemote(gitPath: string, root: string): Promise<void> {
+    this.remoteRead ??= readRemote(gitPath, root).then((remote) => {
+      if (root === this.root) this.remote = remote;
+    });
+    return this.remoteRead;
+  }
+
+  private snapshotVersion() {
+    return String(this.ctx.extension.packageJSON.version);
+  }
+
+  /** Remembers the first page of this history for the next time the view opens. */
+  private save(state: HistoryState, refs: RefSnapshot, view: View) {
+    const page = this.pageSize();
+    this.snapshot = {
+      version: this.snapshotVersion(),
+      signature: this.sign(refs, { ...view, limit: page }),
+      state: {
+        history: {
+          ...state,
+          commits: state.commits.slice(0, page),
+          hasMore: state.hasMore || state.commits.length > page,
+        },
+        prs: [...view.prs],
+      },
+    };
+    this.saveSoon();
+  }
+
+  private saveSoon() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      const dir = this.ctx.storageUri?.fsPath;
+      if (!dir || !this.snapshot) return;
+      writeSnapshot(dir, this.snapshot.state.history.repo.root, this.snapshot).catch(() => {
+        // Only costs the next window its head start.
+      });
+    }, 500);
+  }
+
+  /** Picks up where the last window left off. The first load then checks whether anything changed. */
+  private restore(): HistoryState | undefined {
+    const dir = this.ctx.storageUri?.fsPath;
+    if (!dir || !this.root) return undefined;
+    const snapshot = readSnapshot<Saved>(dir, this.root, this.snapshotVersion());
+    if (!snapshot || snapshot.state.history.selected.value !== this.ref) return undefined;
+    this.snapshot = snapshot;
+    const { history, prs } = snapshot.state;
+    // The setting may have changed since, and the first frame mustn't request photos if it's off.
+    if (!this.avatarsEnabled()) history.avatars = {};
+    this.signature = snapshot.signature;
+    this.uncommitted = history.uncommitted;
+    this.reposKey = JSON.stringify(history.repos);
+    this.forge = { ...this.noForge(), connected: history.github.connected, prs: new Map(prs) };
+    return history;
   }
 
   private prsEnabled() {
     return vscode.workspace.getConfiguration('gistry').get<boolean>('github.pullRequests', true);
   }
 
-  private pullRequests(root: string, remote: RemoteInfo | undefined, interactive = false) {
-    if (!this.prCache || this.prCache.root !== root) {
-      this.prCache = { root, at: 0, connected: false, prs: new Map(), version: 0 };
+  private noForge(): GitHubPrs & { at: number; loading: boolean } {
+    return { connected: false, prs: new Map(), at: 0, loading: false };
+  }
+
+  /** Fetches PRs in the background if they're out of date, and keeps them current while on screen. */
+  private refreshPrs(interactive = false) {
+    const { forge, remote, refs } = this;
+    if (!remote || !refs || !this.prsEnabled()) return;
+    if (forge.loading && !interactive) return;
+    clearTimeout(this.prTimer);
+    const wait = forge.at + PR_TTL - Date.now();
+    if (wait > 0 && !interactive) {
+      if (this.looking && forge.connected) this.prTimer = setTimeout(() => this.refreshPrs(), wait);
+      return;
     }
-    const cache = this.prCache;
-    const stale = Date.now() - cache.at > PR_TTL;
-    if (remote && this.prsEnabled() && (stale || interactive) && !cache.inflight) {
-      cache.inflight = true;
-      void fetchGitHubPrs(remote, interactive)
-        .then(({ connected, prs }) => {
-          const before = JSON.stringify([cache.connected, [...cache.prs]]);
-          cache.connected = connected;
-          cache.prs = prs;
-          cache.at = Date.now();
-          if (JSON.stringify([connected, [...prs]]) !== before) {
-            cache.version++;
-            if (this.prCache === cache) void this.reload(true);
-          }
-        })
-        .finally(() => (cache.inflight = false));
-    }
-    return cache;
+    forge.loading = true;
+    fetchGitHubPrs(remote, interactive)
+      .then(
+        ({ connected, prs }) => Object.assign(forge, { connected, prs }),
+        () => {} // Offline or rate limited: keep showing what we have.
+      )
+      .finally(() => {
+        forge.loading = false;
+        forge.at = Date.now();
+        if (forge !== this.forge) return;
+        void this.reload();
+      });
   }
 
   private async stacks(
     gitPath: string,
     root: string,
-    refs: Awaited<ReturnType<typeof readRefs>>,
-    headName: string | undefined,
-    prs: Map<string, PrInfo>,
-    prVersion: number
+    refs: RefSnapshot,
+    prs: Map<string, PrInfo>
   ): Promise<StackResult> {
-    const key = `${root}|${prVersion}|${headName}|${refs.raw}`;
+    const key = hash([root, refs.raw, [...prs]]);
     if (this.stackCache?.key === key) return this.stackCache.result;
-    let result: StackResult;
+    let result = NO_STACKS;
     try {
-      const trunk = detectTrunk(refs) ?? '';
-      result = trunk ? await computeStacks(gitPath, root, refs, trunk, prs) : { trunk, stacks: [], prs: {} };
-    } catch {
-      result = { trunk: '', stacks: [], prs: {} };
-    }
+      const trunk = detectTrunk(refs);
+      if (trunk) result = await computeStacks(gitPath, root, refs, trunk, prs);
+    } catch {}
     this.stackCache = { key, result };
     return result;
   }
@@ -339,30 +596,29 @@ export class HistoryController implements vscode.Disposable {
       switch (m?.type) {
         case 'ready':
           this.ready = true;
-          await this.reload(true);
+          await this.reload();
           break;
         case 'refresh':
-          if (this.prCache) this.prCache.at = 0;
-          await this.reload(true);
+          this.refresh();
           break;
         case 'selectRef':
           this.ref = m.ref ?? null;
           this.limit = this.pageSize();
           await this.ctx.workspaceState.update(this.refKey(), this.ref);
-          await this.reload(true);
+          await this.reload();
           break;
         case 'selectRepo': {
           const repo = this.api?.repositories.find((r) => r.rootUri.fsPath === m.root);
-          if (repo && repo !== this.repo) this.selectRepo(repo);
+          if (repo && repo.rootUri.fsPath !== this.root) this.selectRepo(repo);
           break;
         }
         case 'loadMore':
           this.limit += this.pageSize();
-          await this.reload(true);
+          await this.reload();
           break;
         case 'details': {
-          if (!this.repo || !this.api) return;
-          const { base, files } = await readChanges(this.api.git.path, this.repo.rootUri.fsPath, m.hash, m.parent);
+          if (!this.root || !this.gitPath) return;
+          const { base, files } = await readChanges(this.gitPath, this.root, m.hash, m.parent);
           this.post({ type: 'details', hash: m.hash, base, files });
           break;
         }
@@ -379,7 +635,7 @@ export class HistoryController implements vscode.Disposable {
           break;
         }
         case 'connectGitHub':
-          if (this.repo && this.remote?.info) this.pullRequests(this.repo.rootUri.fsPath, this.remote.info, true);
+          this.refreshPrs(true);
           break;
         case 'run': {
           // Actions offered by the empty states. Mapped here so the webview can't run arbitrary commands.
@@ -397,7 +653,7 @@ export class HistoryController implements vscode.Disposable {
           await vscode.commands.executeCommand('workbench.view.scm');
           break;
         case 'close':
-          this.onClose?.();
+          this.host.close?.();
           break;
       }
     } catch (err) {
@@ -408,18 +664,20 @@ export class HistoryController implements vscode.Disposable {
   }
 
   private async openDiff(m: { hash: string; base: string; path: string; oldPath?: string; status: string }) {
-    if (!this.repo || !this.api) return;
-    const root = this.repo.rootUri;
+    if (!this.root) return;
+    const root = vscode.Uri.file(this.root);
+    const api = this.api ?? (await this.git);
+    if (!api) return;
     const rightUri = vscode.Uri.joinPath(root, m.path);
     const leftUri = vscode.Uri.joinPath(root, m.oldPath ?? m.path);
-    const left = this.api.toGitUri(leftUri, m.base);
-    const right = this.api.toGitUri(rightUri, m.hash);
+    const left = api.toGitUri(leftUri, m.base);
+    const right = api.toGitUri(rightUri, m.hash);
     const short = m.hash.slice(0, 7);
     const title = `${path.basename(m.path)} (${short}^ ↔ ${short})`;
     await vscode.commands.executeCommand('vscode.diff', left, right, title, { preview: true });
   }
 
-  private html(): string {
+  private html(state: HistoryState | undefined): string {
     const w = this.webview;
     const media = (f: string) => w.asWebviewUri(vscode.Uri.joinPath(this.ctx.extensionUri, 'media', f));
     const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join('');
@@ -434,11 +692,19 @@ export class HistoryController implements vscode.Disposable {
 </head>
 <body data-mode="${this.mode}">
 <div id="app">${BOOT_SHELL}</div>
+${state ? `<script type="application/json" id="snapshot">${inlineJson(state)}</script>` : ''}
 <script nonce="${nonce}" src="${media('main.js')}"></script>
 </body>
 </html>`;
   }
 }
+
+function revArgs(ref: string | null): string[] {
+  if (ref === ALL_BRANCHES) return ['--branches', 'HEAD'];
+  return [ref ? `refs/heads/${ref}` : 'HEAD'];
+}
+
+const hash = (value: unknown) => createHash('sha1').update(JSON.stringify(value)).digest('hex');
 
 export async function commitCommand(
   api: API,

@@ -38,6 +38,7 @@ export interface RepositoryState {
 export interface Repository {
   readonly rootUri: Uri;
   readonly state: RepositoryState;
+  status(): Promise<void>;
   checkout(treeish: string): Promise<void>;
   createBranch(name: string, checkout: boolean, ref?: string): Promise<void>;
 }

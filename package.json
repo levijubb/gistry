@@ -41,9 +41,6 @@
     "theme": "dark"
   },
   "main": "./out/extension.js",
-  "extensionDependencies": [
-    "vscode.git"
-  ],
   "activationEvents": [
     "onStartupFinished"
   ],

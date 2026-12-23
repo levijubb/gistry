@@ -20,6 +20,7 @@
   const details = new Map();
   const failedImg = new Set();
   const byHash = new Map();
+  const rowOf = new Map();
   const mode = document.body.dataset.mode || 'view';
 
   const app = document.getElementById('app');
@@ -302,6 +303,7 @@
 
   const prState = (p) => p?.state || '';
   const PR_LABEL = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' };
+  const prByNumber = (n) => Object.values(S.prs || {}).find((p) => p.number === n);
   function prUrl(n, info) {
     if (info?.url) return info.url;
     return S.remote?.prUrl ? S.remote.prUrl.replace('{n}', String(n)) : '';
@@ -516,7 +518,7 @@
     if (S.hasMore) {
       const rr = commits.length;
       const y = Y(rr);
-      const txt = compactN(S.total - commits.length);
+      const txt = S.total === null ? '···' : compactN(S.total - commits.length);
       const w = Math.max(19, txt.length * 6.2 + 9);
       knocks += `<rect x="${X0 - w / 2 - 3}" y="${y - 12.5}" width="${w + 6}" height="25" rx="12.5"/>`;
       nodes += `<g class="c0"><rect x="${X0 - w / 2}" y="${y - 9.5}" width="${w}" height="19" rx="9.5" fill="currentColor" opacity=".2"/><text x="${X0}" y="${y + 3.3}" text-anchor="middle" fill="currentColor" font-size="9.5" font-weight="600" font-family="var(--font)">${txt}</text></g>`;
@@ -649,8 +651,8 @@
     for (const seg of STACK_BRANCH.values()) {
       if (seg.branch.depth !== 0 || !seg.branch.commits.length) continue;
       const last = seg.branch.commits[seg.branch.commits.length - 1];
-      const lr = S.commits.findIndex((x) => x.hash === last);
-      if (lr < 0 || S.commits[lr].parents[0] !== c.hash) continue;
+      const lr = rowOf.get(last);
+      if (lr === undefined || S.commits[lr].parents[0] !== c.hash) continue;
       const n = seg.stack.branches.length;
       out.push(
         pill(
@@ -664,20 +666,12 @@
         )
       );
     }
-    if (subjectPr)
-      out.push(
-        prPill(
-          subjectPr,
-          Object.values(S.prs || {}).find((p) => p.number === subjectPr)
-        )
-      );
+    if (subjectPr) out.push(prPill(subjectPr, prByNumber(subjectPr)));
     return out.join('');
   }
 
-  function rowHtml(c, r) {
-    const dim = !G.mainline.has(c.hash);
-    const ai = aiOf(c);
-    const ctx = esc(
+  const contextFor = (c) =>
+    esc(
       JSON.stringify({
         webviewSection: 'gistryCommit',
         hash: c.hash,
@@ -685,6 +679,10 @@
         preventDefaultContextMenuItems: true,
       })
     );
+
+  function rowHtml(c, r) {
+    const dim = !G.mainline.has(c.hash);
+    const ai = aiOf(c);
     const p = parseCommit(c);
     const seg = SEG.get(c.hash);
     const showCc = p.cc && (!p.cc.synthetic || G.ccMode);
@@ -693,7 +691,7 @@
     // line up, while the chip inside stays as wide as its own text.
     const lead = G.ccMode ? `<span class="cc-slot">${tag}</span>` : tag;
     const text = showCc ? sentence(p.cc.desc) : p.cc?.synthetic ? sentence(p.cc.desc) : p.text;
-    return `<div class="row${dim ? ' dim' : ''}${selected === c.hash ? ' sel' : ''} ${focusClasses(c, r)}" data-r="${r}" data-hash="${c.hash}" tabindex="-1" data-vscode-context="${ctx}">
+    return `<div class="row${dim ? ' dim' : ''}${selected === c.hash ? ' sel' : ''} ${focusClasses(c, r)}" data-hash="${c.hash}" tabindex="-1" data-vscode-context="${contextFor(c)}">
       <div class="gut" data-f="${seg ? seg.key : 'a' + G.rows[r].alloc.id}"></div>
       <div class="msg">${lead}<span class="subject" title="${esc(c.subject)}">${esc(text)}</span>${pillsFor(c, r)}</div>
       <div class="author">${avatar(c.author, c.email, ai)}<span class="name">${esc(c.author)}</span></div>
@@ -703,7 +701,9 @@
 
   function headerHtml() {
     const count =
-      S && view === 'list' ? `<span class="count" title="${fmtN(S.total)} commits">${fmtN(S.total)}</span>` : '';
+      S && view === 'list' && S.total !== null
+        ? `<span class="count" title="${fmtN(S.total)} commits">${fmtN(S.total)}</span>`
+        : '';
     const label = S ? S.selected.label : '…';
     const isAll = S && S.selected.value === '__all__';
     const multiRepo = S?.repos && S.repos.length > 1;
@@ -724,7 +724,7 @@
     (S.stacks || []).forEach((st) => {
       const segs = st.branches.map((b) => {
         const seg = STACK_BRANCH.get(b.name);
-        const inView = S.commits.some((c) => c.hash === b.tip);
+        const inView = rowOf.has(b.tip);
         const pr = b.pr || S.prs?.[b.name];
         return `<button class="seg${inView ? '' : ' off'}" data-f="${seg.key}" style="--c: var(--lane-${seg.color})" title="${esc(stackSegTitle(seg, pr, inView))}"><span class="dot"></span><span class="cn">${esc(b.name)}</span>${pr ? `<span class="cm pr-n ${prState(pr)}">#${pr.number}</span>` : ''}${b.needsRestack ? `<span class="rs">${I.warn}</span>` : ''}</button>`;
       });
@@ -743,7 +743,7 @@
 
     const seen = new Set();
     const chips = [];
-    const headIdx = S.commits.findIndex((c) => c.hash === S.head.commit);
+    const headIdx = rowOf.get(S.head.commit);
     for (const a of G.allocs) {
       if (!a.count || !a.name || seen.has(a.name) || STACK_BRANCH.has(a.name)) continue;
       seen.add(a.name);
@@ -868,12 +868,6 @@
     const enter = (view === 'list' && opts.animate) || (view !== 'list' && view !== renderedView);
     renderedView = view;
     app.innerHTML = `<div class="shell"><div class="card${enter ? ' enter' : ''}">${headerHtml()}${view === 'list' ? branchesHtml() : ''}${body}${drawerHtml()}</div></div>`;
-    if (enter) {
-      // Stagger the rows that are on screen; everything below shares the last delay.
-      app.querySelectorAll('.rows > .row').forEach((el, i) => {
-        if (i < 18) el.style.setProperty('--i', i);
-      });
-    }
     alignTags();
     applyFocus();
 
@@ -907,11 +901,7 @@
     const totalRows = commits.length + offset + (S.hasMore ? 1 : 0);
     const dangling = G.edges.some((e) => e.toRow === null);
     const height = TOP + totalRows * ROW + (dangling ? 26 : 0);
-    const fadeFrom = dangling
-      ? S.hasMore
-        ? TOP + (commits.length + offset) * ROW + ROW / 2
-        : TOP + (commits.length + offset) * ROW - 8
-      : Infinity;
+    const fadeFrom = dangling ? TOP + (commits.length + offset) * ROW + (S.hasMore ? ROW / 2 : -8) : Infinity;
 
     let rows = '';
     if (showUnc) {
@@ -919,8 +909,7 @@
     }
     rows += commits.map(rowHtml).join('');
     if (S.hasMore) {
-      const left = S.total - commits.length;
-      rows += `<div class="row special loadmore" id="loadMore"><div class="msg"><span class="subject">${loadingMore ? 'Loading…' : 'Earlier history'}</span></div><span class="meta-right">${fmtN(left)} more</span></div>`;
+      rows += `<div class="row special loadmore" id="loadMore"><div class="msg"><span class="subject">${loadingMore ? 'Loading…' : 'Earlier history'}</span></div><span class="meta-right">${S.total === null ? '' : `${fmtN(S.total - commits.length)} more`}</span></div>`;
     }
     const pad = width - LIST_INSET;
     return `<div class="scroller" id="scroller"><div class="list">
@@ -943,7 +932,7 @@
     if (p.cc?.synthetic && MERGE_PR_RE.test(c.subject)) body = body.replace(/^.*\n?/, '');
     body = body.trim();
     const title = cc ? sentence(cc.desc) : p.cc?.synthetic ? sentence(p.cc.desc) : p.text;
-    const prInfo = p.pr ? Object.values(S.prs || {}).find((x) => x.number === p.pr) : null;
+    const prInfo = p.pr ? prByNumber(p.pr) : null;
     const co = (c.coAuthors || [])
       .map((p) => {
         const a = aiOf({ coAuthors: [p] });
@@ -1013,11 +1002,7 @@
       const below = list[i + 1]?.name ?? st.trunk;
       const sideways = b.parent !== below;
       return `<button class="sv-row${isCur ? ' cur' : ''}${sideways ? ' no-rail' : ''}" data-f="${seg.key}" data-svb="${esc(b.name)}" style="--c: var(--lane-${seg.color}); --d: ${b.depth}" title="${esc(
-        stackSegTitle(
-          seg,
-          pr,
-          S.commits.some((c) => c.hash === b.tip)
-        )
+        stackSegTitle(seg, pr, rowOf.has(b.tip))
       )}">
         <span class="sv-dot"></span>
         <span class="sv-name">${esc(b.name)}</span>
@@ -1044,8 +1029,7 @@
   }
   let pendingPin = null;
   function showSegment(seg) {
-    const tipRow = S.commits.findIndex((c) => c.hash === seg.branch.tip);
-    if (tipRow >= 0) return togglePin(seg.key, true);
+    if (rowOf.has(seg.branch.tip)) return togglePin(seg.key, true);
     const top = stackTopFor(seg);
     pendingPin = seg.key;
     selected = null;
@@ -1054,8 +1038,7 @@
   }
 
   function lineageHtml(c) {
-    const r = S.commits.indexOf(c);
-    const a = G.rows[r]?.alloc;
+    const a = G.rows[rowOf.get(c.hash)]?.alloc;
     if (!a || (a.fork === null && a.merge === null)) return '';
     const jump = (row) => {
       const x = S.commits[row];
@@ -1184,7 +1167,6 @@
 
   function hovercardHtml(c, r) {
     const ai = aiOf(c);
-    const row = G.rows[r];
     const humans = (c.coAuthors || []).filter(
       (p) =>
         !ai || !`${p.name} ${p.email}`.match(/claude|anthropic|cursor|copilot|codex|openai|gemini|devin|aider|\[bot\]/i)
@@ -1202,7 +1184,7 @@
         : d.error
           ? '—'
           : `${plural(d.files.length, 'file')}&nbsp; <span class="add">+${fmtN(d.add)}</span> <span class="del">−${fmtN(d.del)}</span>`;
-    const a = row.alloc;
+    const a = G.rows[r].alloc;
     const branch = a.name;
     const fork = a.fork !== null ? S.commits[a.fork] : null;
     const merge = a.merge !== null ? S.commits[a.merge] : null;
@@ -1246,7 +1228,7 @@
 
   function showCard(rowEl, anchor) {
     const hash = rowEl.dataset.hash;
-    const r = Number(rowEl.dataset.r);
+    const r = rowOf.get(hash);
     const c = byHash.get(hash);
     if (!c) return;
     hoverHash = hash;
@@ -1276,8 +1258,7 @@
     if (!hoverHash) return;
     const rowEl = app.querySelector(`.row[data-hash="${hoverHash}"]`);
     if (!rowEl) return hideCard();
-    const c = byHash.get(hoverHash);
-    card.innerHTML = hovercardHtml(c, Number(rowEl.dataset.r));
+    card.innerHTML = hovercardHtml(byHash.get(hoverHash), rowOf.get(hoverHash));
   }
 
   app.addEventListener('mouseover', (ev) => {
@@ -1471,13 +1452,13 @@
     if (t.closest('#copySha') && selected)
       return vscode.postMessage({ type: 'copy', text: selected, label: selected.slice(0, 7) });
     if (t.closest('#uncRow')) return vscode.postMessage({ type: 'openScm' });
-    const prEl = t.closest('.pill.pr[data-url]');
-    if (prEl) return vscode.postMessage({ type: 'openUrl', url: prEl.dataset.url });
+    const linkEl = t.closest('[data-url]');
+    if (linkEl) return vscode.postMessage({ type: 'openUrl', url: linkEl.dataset.url });
     const svEl = t.closest('.sv-row[data-svb]');
     if (svEl) {
       const seg = STACK_BRANCH.get(svEl.dataset.svb);
-      const tip = seg && S.commits.find((c) => c.hash === seg.branch.tip);
-      return tip ? select(tip.hash, true) : seg && showSegment(seg);
+      if (!seg) return;
+      return rowOf.has(seg.branch.tip) ? select(seg.branch.tip, true) : showSegment(seg);
     }
     const stripEl = t.closest('.branches [data-f]');
     if (stripEl) {
@@ -1585,37 +1566,45 @@
     });
   }, 60_000);
 
+  function showState(m, animate = true) {
+    const refKey = `${m.repo.root}|${m.selected.value}`;
+    const changedRef = refKey !== lastRefKey;
+    const firstPaint = view !== 'list';
+    lastRefKey = refKey;
+    if (changedRef) pinned = pendingPin;
+    pendingPin = null;
+    S = m;
+    byHash.clear();
+    rowOf.clear();
+    S.commits.forEach((c, r) => {
+      byHash.set(c.hash, c);
+      rowOf.set(c.hash, r);
+    });
+    indexStacks();
+    G = layout(S.commits, S.selected.mainName);
+    if (selected && !byHash.get(selected)) selected = null;
+    loadingMore = false;
+    view = 'list';
+    hideCard();
+    render({ animate: animate && (changedRef || firstPaint), resetScroll: changedRef });
+    if (selected) requestDetails(byHash.get(selected));
+  }
+
   window.addEventListener('message', (ev) => {
     const m = ev.data;
     switch (m?.type) {
-      case 'state': {
-        const refKey = `${m.repo.root}|${m.selected.value}`;
-        const changedRef = refKey !== lastRefKey;
-        const firstPaint = view !== 'list';
-        lastRefKey = refKey;
-        if (changedRef) pinned = pendingPin;
-        pendingPin = null;
-        S = m;
-        indexStacks();
-        G = layout(S.commits, S.selected.mainName);
-        byHash.clear();
-        for (const c of S.commits) byHash.set(c.hash, c);
-        if (selected && !byHash.has(selected)) selected = null;
-        loadingMore = false;
-        view = 'list';
-        hideCard();
-        render({ animate: changedRef || firstPaint, resetScroll: changedRef });
-        if (selected) requestDetails(byHash.get(selected));
+      case 'state':
+        showState(m);
         break;
-      }
       case 'status':
         if (S) {
           S.uncommitted = m.uncommitted;
+          S.repos = m.repos;
           if (view === 'list') render();
         }
         break;
       case 'loading':
-        setProgress(true);
+        setProgress(!m.done);
         break;
       case 'empty':
         S = null;
@@ -1653,6 +1642,9 @@
     }
   });
 
-  render();
+  // The history from last time, put in the page by the extension. It checks for changes once we're ready.
+  const snapshot = document.getElementById('snapshot');
+  if (snapshot) showState(JSON.parse(snapshot.textContent), false);
+  else render();
   vscode.postMessage({ type: 'ready' });
 })();
