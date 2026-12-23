@@ -6,6 +6,7 @@ import {
   avatarUrl,
   type CommitInfo,
   countCommits,
+  listNew,
   parseSearch,
   type RefSnapshot,
   type RemoteInfo,
@@ -20,6 +21,7 @@ import type { API, Repository } from './gitApi';
 import { fetchGitHubPrs, type GitHubPrs } from './github';
 import { inlineJson, readSnapshot, type Snapshot, writeSnapshot } from './snapshot';
 import { computeStacks, detectTrunk, type PrInfo, type StackResult } from './stacks';
+import { type Seen, Visits } from './visits';
 
 const PR_TTL = 2 * 60 * 1000;
 /** How often to check PRs while some of their CI is still running. */
@@ -66,6 +68,8 @@ interface HistoryState {
   prs: StackResult['prs'];
   remote: Pick<RemoteInfo, 'kind' | 'web' | 'prUrl'> | null;
   github: { available: boolean; connected: boolean };
+  /** Commits that arrived since the history was last looked at. */
+  fresh: { hashes: string[]; since: number };
 }
 
 /** The choices and GitHub data that decide what a history looks like, held still while it loads. */
@@ -82,6 +86,8 @@ interface Saved {
 }
 
 const NO_STACKS: StackResult = { trunk: '', stacks: [], prs: {} };
+
+const visitsByRoot = new Map<string, Visits>();
 
 const delay = (ms: number) => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ms));
 
@@ -272,6 +278,13 @@ export class HistoryController implements vscode.Disposable {
         this.timer = setTimeout(() => this.reload(), 120);
       })
     );
+    const committed = repo.onDidCommit?.(() => {
+      const hash = repo.state.HEAD?.commit;
+      if (!hash) return;
+      this.visits?.ignore(hash);
+      void this.reload();
+    });
+    if (committed) this.repoDisposables.push(committed);
   }
 
   private setRoot(root: string | undefined) {
@@ -297,6 +310,21 @@ export class HistoryController implements vscode.Disposable {
     return `gistry.ref:${this.root}`;
   }
 
+  private get visits(): Visits | undefined {
+    const { root } = this;
+    if (!root) return undefined;
+    let visits = visitsByRoot.get(root);
+    if (!visits) {
+      const key = `gistry.seen:${root}`;
+      visits = new Visits({
+        get: () => this.ctx.workspaceState.get<Seen>(key),
+        set: (seen) => void this.ctx.workspaceState.update(key, seen),
+      });
+      visitsByRoot.set(root, visits);
+    }
+    return visits;
+  }
+
   private updateLooking() {
     this.setLooking(this.host.isVisible() && vscode.window.state.focused);
   }
@@ -306,8 +334,10 @@ export class HistoryController implements vscode.Disposable {
     this.looking = looking;
     if (!looking) {
       clearTimeout(this.prTimer);
+      this.visits?.leave(this);
       return;
     }
+    this.visits?.enter(this);
     this.reload();
   }
 
@@ -420,12 +450,15 @@ export class HistoryController implements vscode.Disposable {
       return;
     }
 
+    const visits = this.visits!;
+    await this.markFresh(visits, refs).catch(() => {}); // Never worth losing the history over.
     void this.readRemote(gitPath, root).then(() => this.refreshPrs());
 
     const { ref, forge } = this;
     const view: View = { ref, limit, connected: forge.connected, prs: forge.prs };
     const signature = this.sign(refs, view);
-    if (signature === this.signature) {
+    const shown = `${signature}|${visits.fresh.size && `${visits.fresh.size}@${visits.since}`}`;
+    if (shown === this.signature) {
       if (uncommitted !== this.uncommitted || reposKey !== this.reposKey) {
         this.uncommitted = uncommitted;
         this.reposKey = reposKey;
@@ -458,6 +491,7 @@ export class HistoryController implements vscode.Disposable {
       hasMore,
       uncommitted,
       avatars: this.avatars(commits),
+      fresh: { hashes: commits.filter((c) => visits.fresh.has(c.hash)).map((c) => c.hash), since: visits.since },
     };
     const state = (stacks: StackResult, count: number | null): HistoryState => ({
       ...base,
@@ -481,16 +515,23 @@ export class HistoryController implements vscode.Disposable {
     if (root !== this.root) return;
     const full = state(stacks, count);
     this.post(full);
-    this.signature = signature;
+    this.signature = shown;
     this.uncommitted = uncommitted;
     this.reposKey = reposKey;
     this.save(full, refs, view);
   }
 
-  /** Everything a history depends on. */
+  /** Everything a history depends on, apart from which commits are marked as new. */
   private sign(refs: RefSnapshot, view: View): string {
     const config = [this.avatarsEnabled(), this.prsEnabled()];
     return hash([refs.raw, view.ref, view.limit, view.connected, [...view.prs], config]);
+  }
+
+  private async markFresh(visits: Visits, refs: RefSnapshot) {
+    const tips = new Map(refs.tips);
+    if (!refs.head.name) tips.set('HEAD', refs.head.commit!);
+    const shown = this.ref === ALL_BRANCHES ? [...tips.keys()] : [this.ref ?? refs.head.name ?? 'HEAD'];
+    await visits.update(tips, shown, (from, exclude) => listNew(this.gitPath!, this.root!, from, exclude));
   }
 
   private avatarsEnabled() {
@@ -529,6 +570,7 @@ export class HistoryController implements vscode.Disposable {
           ...state,
           commits: state.commits.slice(0, page),
           hasMore: state.hasMore || state.commits.length > page,
+          fresh: { hashes: [], since: 0 },
         },
         prs: [...view.prs],
       },
@@ -557,7 +599,7 @@ export class HistoryController implements vscode.Disposable {
     const { history, prs } = snapshot.state;
     // The setting may have changed since, and the first frame mustn't request photos if it's off.
     if (!this.avatarsEnabled()) history.avatars = {};
-    this.signature = snapshot.signature;
+    this.signature = `${snapshot.signature}|0`;
     this.uncommitted = history.uncommitted;
     this.reposKey = JSON.stringify(history.repos);
     this.forge = { ...this.noForge(), connected: history.github.connected, prs: new Map(prs) };

@@ -332,6 +332,13 @@ export async function countCommits(gitPath: string, cwd: string, revArgs: string
   return Number(out.trim()) || 0;
 }
 
+/** The commits reachable from `tips` but not from `exclude`, whose commits may since have been pruned. */
+export async function listNew(gitPath: string, cwd: string, tips: string[], exclude: string[]): Promise<string[]> {
+  const input = [...tips, ...exclude.map((h) => `^${h}`)].map((rev) => `${rev}\n`).join('');
+  const args = ['rev-list', '--ignore-missing', '--max-count=1000', '--stdin'];
+  return (await runGit(gitPath, cwd, args, input)).split('\n').filter(Boolean);
+}
+
 let emptyTreeCache: string | undefined;
 async function emptyTree(gitPath: string, cwd: string): Promise<string> {
   if (!emptyTreeCache) {

@@ -86,6 +86,7 @@ async function stateFor(ref, mode) {
       prs: st.prs,
       remote: remote ? { kind: remote.kind, web: remote.web, prUrl: remote.prUrl } : null,
       github: { available: true, connected: true },
+      fresh: { hashes: [], since: 0 },
     },
   };
 }

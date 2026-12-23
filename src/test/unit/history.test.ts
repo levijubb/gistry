@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, test } from 'node:test';
-import { childrenFirst, parseSearch, readLog, readRefs, searchLog } from '../../git';
+import { childrenFirst, listNew, parseSearch, readLog, readRefs, searchLog } from '../../git';
 import { TestRepo } from './repo';
 
 let repo: TestRepo;
@@ -68,6 +68,15 @@ describe('commit order', () => {
     assert.deepEqual(order([c('b', 'a'), c('d', 'b'), c('c', 'b'), c('a')]), ['d', 'c', 'b', 'a']);
     const fine = [c('d', 'b'), c('c', 'b'), c('b', 'a'), c('a')];
     assert.equal(childrenFirst(fine), fine);
+  });
+});
+
+describe('listNew', () => {
+  test('lists commits since a tip, even if another tip was pruned', async () => {
+    const seen = repo.commit('seen');
+    const fresh = [repo.commit('one'), repo.commit('two')].reverse();
+    const gone = 'deadbeef'.repeat(5);
+    assert.deepEqual(await listNew('git', repo.dir, [fresh[0]], [seen, gone]), fresh);
   });
 });
 
