@@ -44,13 +44,11 @@ const BACKDROP = {
 /** Builds webview state for a ref ('all' | 'head' | branch name) using the extension's own code. */
 async function stateFor(ref, mode) {
   const refs = await git.readRefs('git', repo);
-  const head = (await git.runGit('git', repo, ['rev-parse', 'HEAD'])).trim();
-  const headName = (await git.runGit('git', repo, ['symbolic-ref', '--short', 'HEAD'])).trim();
+  const { commit: head, name: headName } = refs.head;
   const rev = ref === 'all' ? ['--branches', 'HEAD'] : ref === 'head' ? ['HEAD'] : [`refs/heads/${ref}`];
   const commits = await git.readLog('git', repo, rev, 200, refs.byCommit);
   const total = await git.countCommits('git', repo, rev);
-  const trunk = await stacks.detectTrunk('git', repo, refs.branches, headName);
-  const st = await stacks.computeStacks('git', repo, refs.tips, trunk, new Map());
+  const st = await stacks.computeStacks('git', repo, refs, stacks.detectTrunk(refs), new Map());
   const remote = await git.readRemote('git', repo);
   const details = {};
   for (const c of commits) details[c.hash] = await git.readChanges('git', repo, c.hash, c.parents[0]);

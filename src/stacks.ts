@@ -1,4 +1,4 @@
-import { runGit } from './git';
+import { type RefSnapshot, runGit } from './git';
 
 export type PrState = 'open' | 'draft' | 'merged' | 'closed';
 
@@ -35,34 +35,11 @@ export interface StackResult {
 const MAX_BRANCHES = 80;
 const MAX_SEGMENT = 300;
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length);
-  let i = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (i < items.length) {
-      const k = i++;
-      out[k] = await fn(items[k]);
-    }
-  });
-  await Promise.all(workers);
-  return out;
-}
-
-export async function detectTrunk(
-  gitPath: string,
-  cwd: string,
-  branches: string[],
-  head: string | undefined
-): Promise<string | undefined> {
-  try {
-    const remoteHead = (
-      await runGit(gitPath, cwd, ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'])
-    ).trim();
-    const name = remoteHead.slice(remoteHead.indexOf('/') + 1);
-    if (name && branches.includes(name)) return name;
-  } catch {}
+export function detectTrunk(refs: RefSnapshot): string | undefined {
+  const { branches, remoteHead, head } = refs;
+  if (remoteHead && branches.includes(remoteHead)) return remoteHead;
   for (const b of ['main', 'master', 'trunk', 'develop', 'dev']) if (branches.includes(b)) return b;
-  return head ?? branches[0];
+  return head.name ?? branches[0];
 }
 
 interface GraphiteMeta {
@@ -70,22 +47,31 @@ interface GraphiteMeta {
   pr?: PrInfo;
 }
 
-async function readGraphite(gitPath: string, cwd: string): Promise<Map<string, GraphiteMeta>> {
+async function readGraphite(gitPath: string, cwd: string, refs: RefSnapshot): Promise<Map<string, GraphiteMeta>> {
   const out = new Map<string, GraphiteMeta>();
-  let list = '';
+  // Graphite keeps metadata for deleted branches; only the live ones matter.
+  const names = [...refs.graphite.keys()].filter((b) => refs.tips.has(b));
+  if (!names.length) return out;
+  let blobs: string;
   try {
-    list = await runGit(gitPath, cwd, ['for-each-ref', '--format=%(refname)%1f%(objectname)', 'refs/branch-metadata/']);
+    const oids = names.map((b) => refs.graphite.get(b)).join('\n');
+    blobs = await runGit(gitPath, cwd, ['cat-file', '--batch=%(objectname) %(objectsize)'], `${oids}\n`);
   } catch {
     return out;
   }
-  const entries = list
-    .split('\n')
-    .filter(Boolean)
-    .slice(0, 200)
-    .map((l) => l.split('\x1f'));
-  await mapLimit(entries, 8, async ([ref, obj]) => {
+
+  const data = Buffer.from(blobs);
+  let at = 0;
+  for (const name of names) {
+    const eol = data.indexOf(10, at);
+    if (eol < 0) break;
+    const size = Number(data.toString('utf8', at, eol).split(' ')[1]);
+    at = eol + 1;
+    if (!Number.isInteger(size)) continue; // "<oid> missing"
+    const blob = data.toString('utf8', at, at + size);
+    at += size + 1;
     try {
-      const json = JSON.parse(await runGit(gitPath, cwd, ['cat-file', '-p', obj]));
+      const json = JSON.parse(blob);
       const meta: GraphiteMeta = {};
       if (typeof json.parentBranchName === 'string') meta.parent = json.parentBranchName;
       const p = json.prInfo;
@@ -108,61 +94,66 @@ async function readGraphite(gitPath: string, cwd: string): Promise<Map<string, G
                     : undefined,
         };
       }
-      out.set(ref.slice('refs/branch-metadata/'.length), meta);
+      out.set(name, meta);
     } catch {}
-  });
+  }
   return out;
 }
 
-async function revList(gitPath: string, cwd: string, tip: string, exclude: string): Promise<string[]> {
+/** Every commit on a local branch but not on trunk, with its parents. One git process however many branches there are. */
+async function readUnmerged(gitPath: string, cwd: string, trunk: string): Promise<Map<string, string[]>> {
+  const dag = new Map<string, string[]>();
   try {
-    const out = await runGit(gitPath, cwd, [
-      'rev-list',
-      '--first-parent',
-      `--max-count=${MAX_SEGMENT}`,
-      tip,
-      `^${exclude}`,
-      '--',
-    ]);
-    return out.split('\n').filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-async function isAncestor(gitPath: string, cwd: string, a: string, b: string): Promise<boolean> {
-  try {
-    await runGit(gitPath, cwd, ['merge-base', '--is-ancestor', a, b]);
-    return true;
-  } catch {
-    return false;
-  }
+    const out = await runGit(gitPath, cwd, ['rev-list', '--parents', '--branches', `^refs/heads/${trunk}`, '--']);
+    for (const line of out.split('\n')) {
+      if (!line) continue;
+      const [hash, ...parents] = line.split(' ');
+      dag.set(hash, parents);
+    }
+  } catch {}
+  return dag;
 }
 
 export async function computeStacks(
   gitPath: string,
   cwd: string,
-  tips: Map<string, string>,
+  refs: RefSnapshot,
   trunk: string,
   prs: Map<string, PrInfo>
 ): Promise<StackResult> {
-  const graphite = await readGraphite(gitPath, cwd);
+  const { tips } = refs;
+  const [graphite, dag] = await Promise.all([readGraphite(gitPath, cwd, refs), readUnmerged(gitPath, cwd, trunk)]);
 
-  let unmerged: string[] = [];
-  try {
-    const out = await runGit(gitPath, cwd, [
-      'for-each-ref',
-      '--no-merged',
-      trunk,
-      '--format=%(refname:short)',
-      'refs/heads/',
-    ]);
-    unmerged = out.split('\n').filter((b) => b && b !== trunk && tips.has(b));
-  } catch {
-    unmerged = [];
-  }
-  const candidates = unmerged.slice(0, MAX_BRANCHES);
+  const candidates = [...tips.keys()].filter((b) => b !== trunk && dag.has(tips.get(b)!)).slice(0, MAX_BRANCHES);
   const candSet = new Set(candidates);
+
+  /** The unmerged commits reachable from a branch, including its tip. */
+  const reachCache = new Map<string, Set<string>>();
+  const reach = (branch: string): Set<string> => {
+    let seen = reachCache.get(branch);
+    if (seen) return seen;
+    seen = new Set();
+    const queue = [tips.get(branch)!];
+    while (queue.length) {
+      const h = queue.pop()!;
+      if (seen.has(h) || !dag.has(h)) continue;
+      seen.add(h);
+      queue.push(...dag.get(h)!);
+    }
+    reachCache.set(branch, seen);
+    return seen;
+  };
+  /** First-parent commits of a branch that `exclude` doesn't have (or trunk, which `dag` already leaves out). */
+  const ownCommits = (branch: string, exclude: string): string[] => {
+    const skip = exclude === trunk ? undefined : reach(exclude);
+    const out: string[] = [];
+    let h: string | undefined = tips.get(branch);
+    while (h && dag.has(h) && !skip?.has(h) && out.length < MAX_SEGMENT) {
+      out.push(h);
+      h = dag.get(h)![0];
+    }
+    return out;
+  };
 
   const tipOwners = new Map<string, string[]>();
   for (const b of candidates) {
@@ -171,24 +162,19 @@ export async function computeStacks(
   }
 
   const parents = new Map<string, { parent: string; source: StackBranch['source'] }>();
-  await mapLimit(candidates, 8, async (b) => {
+  for (const b of candidates) {
     const pr = prs.get(b);
     const declared =
       graphite.get(b)?.parent ?? (pr && (pr.state === 'open' || pr.state === 'draft') ? pr.base : undefined);
     if (declared && declared !== b && (declared === trunk || candSet.has(declared))) {
       parents.set(b, { parent: declared, source: graphite.get(b)?.parent ? 'graphite' : 'pr' });
-      return;
+      continue;
     }
-    const chain = await revList(gitPath, cwd, tips.get(b)!, trunk);
-    for (let i = 1; i < chain.length; i++) {
-      const owners = (tipOwners.get(chain[i]) ?? []).filter((o) => o !== b);
-      if (owners.length) {
-        parents.set(b, { parent: owners.sort()[0], source: 'history' });
-        return;
-      }
-    }
-    parents.set(b, { parent: trunk, source: 'history' });
-  });
+    const below = ownCommits(b, trunk)
+      .slice(1)
+      .find((h) => tipOwners.has(h));
+    parents.set(b, { parent: below ? tipOwners.get(below)!.sort()[0] : trunk, source: 'history' });
+  }
 
   for (const b of candidates) {
     const seen = new Set<string>([b]);
@@ -223,15 +209,12 @@ export async function computeStacks(
     walk(root, 0);
     if (order.length < 2) continue;
 
-    const branches = await mapLimit(order, 8, async ({ name, depth }) => {
+    const branches = order.map(({ name, depth }): StackBranch => {
       const { parent, source } = parents.get(name)!;
       const p = candSet.has(parent) ? parent : trunk;
       const tip = tips.get(name)!;
-      const [commits, onTop] = await Promise.all([
-        revList(gitPath, cwd, tip, p),
-        p === trunk ? Promise.resolve(true) : isAncestor(gitPath, cwd, tips.get(p)!, tip),
-      ]);
-      return { name, tip, parent: p, depth, commits, needsRestack: !onTop, source, pr: prOf(name) } as StackBranch;
+      const needsRestack = p !== trunk && !reach(name).has(tips.get(p)!);
+      return { name, tip, parent: p, depth, commits: ownCommits(name, p), needsRestack, source, pr: prOf(name) };
     });
     const seen = new Map<string, number>();
     for (const b of branches) for (const h of b.commits) seen.set(h, (seen.get(h) ?? 0) + 1);
