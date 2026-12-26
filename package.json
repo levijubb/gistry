@@ -217,7 +217,7 @@
     "screenshots": "npm run compile && node scripts/screenshots/render.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "@types/mocha": "^10.0.10",
     "@types/node": "^24.19.5",
     "@types/vscode": "^1.85.0",
@@ -225,6 +225,6 @@
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
     "ovsx": "^1.5.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
