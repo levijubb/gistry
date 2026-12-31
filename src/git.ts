@@ -295,13 +295,19 @@ function streamMatches(
     const child = spawn(gitPath, [...GLOBAL_ARGS, 'log', LOG_FORMAT, ...revArgs, '--', ...pathspecs], {
       cwd,
       env: gitEnv(),
-      signal,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let buffer = '';
     let stderr = '';
     let count = 0;
     let stopped = false;
+    // Kill manually instead of passing `signal` to `spawn`, which emits `AbortError` before the process exits.
+    const onAbort = () => {
+      stopped = true;
+      child.kill();
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
     child.stdout.on('data', (chunk: string) => {
@@ -319,8 +325,13 @@ function streamMatches(
         }
       }
     });
-    child.on('error', (err) => (signal?.aborted ? resolve() : reject(err)));
+    child.on('error', (err) => {
+      cleanup();
+      if (signal?.aborted) resolve();
+      else reject(err);
+    });
     child.on('close', (code) => {
+      cleanup();
       if (code && !stopped && !signal?.aborted) reject(new Error(stderr.trim() || `git log exited with ${code}`));
       else resolve();
     });

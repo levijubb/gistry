@@ -45,7 +45,7 @@ describe('git helpers', () => {
   before(() => {
     repo = makeRepo();
   });
-  after(() => rmSync(repo, { recursive: true, force: true }));
+  after(() => rmSync(repo, { recursive: true, force: true, maxRetries: 10 }));
 
   test('readRefs lists branches and peels annotated tags to their commit', async () => {
     const refs = await readRefs(GIT, repo);

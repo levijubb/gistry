@@ -10,7 +10,7 @@ describe('snapshots', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'gistry-snapshot-'));
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
 
   const snapshot = { version: '1.0.0', signature: 'abc', state: { subject: 'hi' } };
 

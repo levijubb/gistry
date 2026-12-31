@@ -54,7 +54,7 @@ export class TestRepo {
   }
 
   remove() {
-    rmSync(this.dir, { recursive: true, force: true });
+    rmSync(this.dir, { recursive: true, force: true, maxRetries: 10 });
   }
 
   private run(args: string[], env: Record<string, string> = {}, input?: string): string {
