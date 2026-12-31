@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/levijubb/gistry/compare/v0.4.0...v0.4.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* wait for aborted search processes to exit before resolving ([a88c49d](https://github.com/levijubb/gistry/commit/a88c49de25cbcfce076a73a559d22d8d7cb8e166))
+
 ## [0.4.0](https://github.com/levijubb/gistry/compare/v0.3.1...v0.4.0) (2026-12-23)
 
 
